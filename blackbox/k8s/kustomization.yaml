@@ -16,3 +16,19 @@ resources:
   - api-gateway.yaml
   - frontend.yaml
   - ingress.yaml
+  - hpa.yaml
+
+# All deployments: cpu request (required for the HPAs) and drop the fixed
+# replica count so the HPA owns scaling without ArgoCD selfHeal fighting it.
+patches:
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: remove
+        path: /spec/replicas
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: 100m
+            memory: 128Mi

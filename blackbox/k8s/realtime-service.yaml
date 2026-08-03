@@ -8,6 +8,11 @@ spec:
     app: realtime-service
   ports:
     - port: 4005
+  # socket.io polling handshake must hit the same pod; every pod subscribes to
+  # the redis events channel so multi-replica delivery already works.
+  # ponytail: ClientIP affinity is enough behind one proxy hop; use the
+  # socket.io redis adapter if clients ever hit pods through many LB hops.
+  sessionAffinity: ClientIP
 ---
 apiVersion: apps/v1
 kind: Deployment

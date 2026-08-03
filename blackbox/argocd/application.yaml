@@ -6,9 +6,9 @@ metadata:
 spec:
   project: blackbox
   source:
-    # ponytail: placeholder — point at this repo's real remote URL.
-    repoURL: https://github.com/your-org/obs-stack-poc.git
-    targetRevision: main
+    repoURL: https://github.com/mahkassem/obs-stack-poc.git
+    # ponytail: pinned to the feature branch for the POC; move to main on merge.
+    targetRevision: claude/argocd-k8s-autoscaling-3ecd14
     path: blackbox/k8s
   destination:
     server: https://kubernetes.default.svc
