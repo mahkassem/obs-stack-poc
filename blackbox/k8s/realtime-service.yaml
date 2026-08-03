@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: realtime-service
+  namespace: blackbox
+spec:
+  selector:
+    app: realtime-service
+  ports:
+    - port: 4005
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: realtime-service
+  namespace: blackbox
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: realtime-service
+  template:
+    metadata:
+      labels:
+        app: realtime-service
+    spec:
+      containers:
+        - name: realtime-service
+          image: blackbox/realtime-service:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "4005"
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: blackbox-secrets
+                  key: JWT_SECRET
+            - name: REDIS_URL
+              value: redis://redis:6379
+          ports:
+            - containerPort: 4005
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 4005
+            periodSeconds: 5

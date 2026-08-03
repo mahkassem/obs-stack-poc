@@ -1,0 +1,162 @@
+# Blackbox e-commerce POC — everything local.
+# cp .env.example .env && docker compose up --build
+# Frontend: http://localhost:8080 (nginx proxies /api -> gateway, /socket.io -> realtime)
+
+x-db-common: &db-common
+  image: postgres:16-alpine
+  restart: unless-stopped
+
+services:
+  # ---- one Postgres per service (database-per-service) ----
+  auth-db:
+    <<: *db-common
+    environment:
+      POSTGRES_USER: auth
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpass}
+      POSTGRES_DB: auth_db
+    volumes:
+      - auth-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth -d auth_db"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  product-db:
+    <<: *db-common
+    environment:
+      POSTGRES_USER: product
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpass}
+      POSTGRES_DB: product_db
+    volumes:
+      - product-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U product -d product_db"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  order-db:
+    <<: *db-common
+    environment:
+      POSTGRES_USER: order_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpass}
+      POSTGRES_DB: order_db
+    volumes:
+      - order-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U order_user -d order_db"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  payment-db:
+    <<: *db-common
+    environment:
+      POSTGRES_USER: payment
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpass}
+      POSTGRES_DB: payment_db
+    volumes:
+      - payment-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payment -d payment_db"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # ---- node services ----
+  auth-service:
+    build: { context: ., dockerfile: services/auth-service/Dockerfile }
+    restart: unless-stopped
+    environment:
+      PORT: 4001
+      DATABASE_URL: postgres://auth:${POSTGRES_PASSWORD:-devpass}@auth-db:5432/auth_db
+      JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
+    depends_on:
+      auth-db: { condition: service_healthy }
+
+  product-service:
+    build: { context: ., dockerfile: services/product-service/Dockerfile }
+    restart: unless-stopped
+    environment:
+      PORT: 4002
+      DATABASE_URL: postgres://product:${POSTGRES_PASSWORD:-devpass}@product-db:5432/product_db
+    depends_on:
+      product-db: { condition: service_healthy }
+
+  order-service:
+    build: { context: ., dockerfile: services/order-service/Dockerfile }
+    restart: unless-stopped
+    environment:
+      PORT: 4003
+      DATABASE_URL: postgres://order_user:${POSTGRES_PASSWORD:-devpass}@order-db:5432/order_db
+      JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+      REDIS_URL: redis://redis:6379
+      PRODUCT_URL: http://product-service:4002
+    depends_on:
+      order-db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  payment-service:
+    build: { context: ., dockerfile: services/payment-service/Dockerfile }
+    restart: unless-stopped
+    environment:
+      PORT: 4004
+      DATABASE_URL: postgres://payment:${POSTGRES_PASSWORD:-devpass}@payment-db:5432/payment_db
+      JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+      REDIS_URL: redis://redis:6379
+      ORDER_URL: http://order-service:4003
+    depends_on:
+      payment-db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  realtime-service:
+    build: { context: ., dockerfile: services/realtime-service/Dockerfile }
+    restart: unless-stopped
+    environment:
+      PORT: 4005
+      JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      redis: { condition: service_healthy }
+
+  api-gateway:
+    build: { context: ., dockerfile: services/api-gateway/Dockerfile }
+    restart: unless-stopped
+    environment:
+      PORT: 4000
+      AUTH_URL: http://auth-service:4001
+      PRODUCT_URL: http://product-service:4002
+      ORDER_URL: http://order-service:4003
+      PAYMENT_URL: http://payment-service:4004
+    depends_on:
+      - auth-service
+      - product-service
+      - order-service
+      - payment-service
+
+  frontend:
+    build: { context: ., dockerfile: frontend/Dockerfile }
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - api-gateway
+      - realtime-service
+
+volumes:
+  auth-db-data:
+  product-db-data:
+  order-db-data:
+  payment-db-data:

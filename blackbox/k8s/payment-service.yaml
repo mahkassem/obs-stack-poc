@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment-service
+  namespace: blackbox
+spec:
+  selector:
+    app: payment-service
+  ports:
+    - port: 4004
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-service
+  namespace: blackbox
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: payment-service
+  template:
+    metadata:
+      labels:
+        app: payment-service
+    spec:
+      containers:
+        - name: payment-service
+          image: blackbox/payment-service:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "4004"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: blackbox-secrets
+                  key: POSTGRES_PASSWORD
+            - name: DATABASE_URL
+              value: postgres://payment:$(POSTGRES_PASSWORD)@payment-db:5432/payment_db
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: blackbox-secrets
+                  key: JWT_SECRET
+            - name: INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: blackbox-secrets
+                  key: INTERNAL_TOKEN
+            - name: REDIS_URL
+              value: redis://redis:6379
+            - name: ORDER_URL
+              value: http://order-service:4003
+          ports:
+            - containerPort: 4004
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 4004
+            periodSeconds: 5

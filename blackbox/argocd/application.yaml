@@ -1,0 +1,21 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: blackbox
+  namespace: argocd
+spec:
+  project: blackbox
+  source:
+    # ponytail: placeholder — point at this repo's real remote URL.
+    repoURL: https://github.com/your-org/obs-stack-poc.git
+    targetRevision: main
+    path: blackbox/k8s
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: blackbox
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
