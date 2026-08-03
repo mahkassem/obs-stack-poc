@@ -1,0 +1,15 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: blackbox
+  namespace: argocd
+spec:
+  description: Blackbox e-commerce POC
+  sourceRepos:
+    - "*" # ponytail: pin to the real repo URL once it has a remote
+  destinations:
+    - namespace: blackbox
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace

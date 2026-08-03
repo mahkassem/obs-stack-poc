@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: product-service
+  namespace: blackbox
+spec:
+  selector:
+    app: product-service
+  ports:
+    - port: 4002
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: product-service
+  namespace: blackbox
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: product-service
+  template:
+    metadata:
+      labels:
+        app: product-service
+    spec:
+      containers:
+        - name: product-service
+          image: blackbox/product-service:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "4002"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: blackbox-secrets
+                  key: POSTGRES_PASSWORD
+            - name: DATABASE_URL
+              value: postgres://product:$(POSTGRES_PASSWORD)@product-db:5432/product_db
+          ports:
+            - containerPort: 4002
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 4002
+            periodSeconds: 5
