@@ -1,5 +1,5 @@
 // Smoke check for the payment -> order status flip, end to end through the gateway.
-// Run the stack first, then: npx tsx test.ts   (or: node test.ts on Node >= 22.18)
+// Run the stack first, then: npx tsx test.mts   (or: node test.mts on Node >= 22.18)
 import assert from "node:assert/strict";
 
 const BASE = process.env.BASE_URL || "http://localhost:8080/api";

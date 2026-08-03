@@ -41,8 +41,8 @@ the realtime service, so the browser only ever talks to one origin.
 Smoke checks (stack must be running):
 
 ```sh
-cd services/auth-service    && npx tsx test.ts   # register/login/me
-cd services/payment-service && npx tsx test.ts   # payment -> order status flip
+cd services/auth-service    && npx tsx test.mts   # register/login/me
+cd services/payment-service && npx tsx test.mts   # payment -> order status flip
 ```
 
 > Behind a TLS-intercepting proxy? Drop its CA bundle at `blackbox/extra-ca.crt`

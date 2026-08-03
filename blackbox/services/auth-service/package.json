@@ -6,7 +6,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/auth-service/src/index.js",
-    "test": "tsx test.ts"
+    "test": "tsx test.mts"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

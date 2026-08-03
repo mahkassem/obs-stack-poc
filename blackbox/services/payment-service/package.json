@@ -6,7 +6,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/payment-service/src/index.js",
-    "test": "tsx test.ts"
+    "test": "tsx test.mts"
   },
   "dependencies": {
     "express": "^4.19.2",
