@@ -183,6 +183,7 @@ services:
     depends_on:
       - api-gateway
       - realtime-service
+      - otel-collector # nginx resolves the /otlp proxy target at startup
 
   # ---- observability: OTel collector -> Tempo/Prometheus, Promtail -> Loki, Grafana on top ----
   otel-collector:

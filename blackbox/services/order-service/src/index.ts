@@ -1,7 +1,7 @@
 import express, { type Request, type Response } from "express";
 import Redis from "ioredis";
 import { authedUser, requireAuth, requireInternal } from "../../_shared/auth";
-import { observability, tagOrder } from "../../_shared/otel";
+import { eventContext, observability, tagOrder } from "../../_shared/otel";
 import { initDb, pool } from "./db";
 
 const PORT = Number(process.env.PORT || 4003);
@@ -22,7 +22,7 @@ const wrap =
 
 function publish(type: string, userId: number, data: Record<string, unknown>): void {
   redis
-    .publish("events", JSON.stringify({ type, userId, data, at: new Date().toISOString() }))
+    .publish("events", JSON.stringify({ type, userId, data, at: new Date().toISOString(), otel: eventContext() }))
     .catch((err) => console.error("redis publish failed", err));
 }
 

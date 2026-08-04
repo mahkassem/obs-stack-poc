@@ -5,5 +5,7 @@ import { io, type Socket } from "socket.io-client";
 const WS_URL: string = import.meta.env.VITE_WS_URL || "/";
 
 export function connectSocket(token: string): Socket {
-  return io(WS_URL, { auth: { token } });
+  // websocket-only: the polling handshake needs sticky sessions, which the
+  // 2-replica realtime deployment (HPA min 2) doesn't have.
+  return io(WS_URL, { auth: { token }, transports: ["websocket"] });
 }
