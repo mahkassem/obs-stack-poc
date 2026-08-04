@@ -1,3 +1,4 @@
+import "../../_shared/profiling"; // must run before anything CPU-heavy
 import express from "express";
 import { createProxyMiddleware } from "http-proxy-middleware";
 import { observability } from "../../_shared/otel";

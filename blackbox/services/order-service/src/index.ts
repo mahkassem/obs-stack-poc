@@ -1,3 +1,4 @@
+import "../../_shared/profiling"; // must run before anything CPU-heavy
 import express, { type Request, type Response } from "express";
 import Redis from "ioredis";
 import { authedUser, requireAuth, requireInternal } from "../../_shared/auth";

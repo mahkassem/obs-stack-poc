@@ -18,6 +18,9 @@ x-otel-env: &otel-env
   OTEL_LOGS_EXPORTER: none
   OTEL_METRIC_EXPORT_INTERVAL: "15000"
   OTEL_NODE_RESOURCE_DETECTORS: env,host,os,process,serviceinstance
+  # Continuous profiling: _shared/profiling.ts pushes wall/CPU profiles here,
+  # tagged service_name=$OTEL_SERVICE_NAME so Grafana can link traces→profiles.
+  PYROSCOPE_SERVER_ADDRESS: http://pyroscope:4040
 
 x-pg-exporter: &pg-exporter
   image: quay.io/prometheuscommunity/postgres-exporter:v0.16.0
@@ -226,6 +229,14 @@ services:
     depends_on:
       - loki
 
+  pyroscope:
+    image: grafana/pyroscope:1.10.0
+    restart: unless-stopped
+    volumes:
+      - pyroscope-data:/data
+    ports:
+      - "4040:4040" # direct UI/API — Grafana is the primary front-end
+
   prometheus:
     image: prom/prometheus:v2.55.1
     restart: unless-stopped
@@ -258,6 +269,7 @@ services:
       - prometheus
       - loki
       - tempo
+      - pyroscope
 
   # ---- infra exporters ----
   # (container CPU/mem comes from the collector's docker_stats receiver —
@@ -309,5 +321,6 @@ volumes:
   payment-db-data:
   tempo-data:
   loki-data:
+  pyroscope-data:
   prometheus-data:
   grafana-data:

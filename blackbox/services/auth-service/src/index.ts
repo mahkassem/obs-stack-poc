@@ -1,3 +1,4 @@
+import "../../_shared/profiling"; // must run before anything CPU-heavy
 import express, { type Request, type Response } from "express";
 import bcrypt from "bcryptjs";
 import { authedUser, requireAuth, signToken } from "../../_shared/auth";

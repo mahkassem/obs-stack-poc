@@ -50,6 +50,24 @@ datasources:
             value: service
       tracesToMetrics:
         datasourceUid: prometheus
+      # Span → "Profiles for this span" button. Links by service: the span's
+      # service.name resource attribute selects {service_name="..."} in
+      # Pyroscope (profiling.ts uses OTEL_SERVICE_NAME as the app name, so the
+      # values always match). Scoped to the span's time range.
+      tracesToProfiles:
+        datasourceUid: pyroscope
+        # The Node SDK's CPU-time profile (wall profiler with collectCpuTime);
+        # process_cpu:* here is only Pyroscope's own Go runtime.
+        profileTypeId: wall:cpu:nanoseconds:wall:nanoseconds
+        tags:
+          - key: service.name
+            value: service_name
+
+  - name: Pyroscope
+    uid: pyroscope
+    type: grafana-pyroscope-datasource
+    access: proxy
+    url: http://pyroscope:4040
 
   - name: Redis
     uid: redis
