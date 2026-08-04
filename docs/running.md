@@ -286,8 +286,67 @@ Folder **Blackbox** in Grafana:
 
 ![Tracing dashboard with service graph and RED panels](images/grafana-tracing-dashboard.png)
 
+- **Outbox health (pg-boss)** — queue depth by state, job throughput,
+  dead-letter queue size (red when non-zero), and the failed-job log stream
+  (see next section).
+
 Grafana also has direct SQL datasources for all 4 Postgres DBs and Redis, so
 you can inspect rows (Explore → e.g. **auth_db**) without port-forwarding.
+
+### Outbox, retries, and the DLQ
+
+Payments are asynchronous: `POST /payments` commits a `pending` payment plus
+an `order-mark-paid` pg-boss job in one transaction, and the job flips the
+order with retries (5 attempts, exponential backoff from 2s, then the
+dead-letter queue). Watch it fail and recover:
+
+```bash
+docker compose stop order-service
+```
+
+Pay an order in the UI (it returns 202 and stays `pending`), then look at the
+**Outbox health** dashboard: `order-mark-paid` climbs in `retry` state, the
+failed-job panel streams `job_failed` lines, and each line's `trace_id` links
+to the Tempo trace where every retry is a span with the exception recorded.
+
+![Outbox health dashboard during an order-service outage](images/grafana-outbox-dashboard.png)
+
+```bash
+docker compose start order-service
+```
+
+Within a retry interval the job succeeds: the order flips to `paid`, the
+payment settles `succeeded`, and the UI catches up via the websocket events.
+
+Useful queries while it's failing:
+
+```
+{name="order-mark-paid" && status=error}          # TraceQL: failed job attempts
+{service="payment-service"} | json | msg=`job_failed`   # LogQL: with trace_id links
+```
+
+Leave order-service down for ~1 minute and the job exhausts its retries and
+moves to `order-mark-paid-dlq` — the dashboard's DLQ stat goes red. Inspect
+dead letters with plain SQL; pg-boss keeps them in the service's own DB:
+
+```bash
+docker compose exec payment-db psql -U payment -d payment_db \
+  -c "select id, name, data, output from pgboss.job where name = 'order-mark-paid-dlq'"
+```
+
+Re-drive them (move back onto the work queue) once the cause is fixed:
+
+```bash
+docker compose exec payment-db psql -U payment -d payment_db -c "
+  with moved as (
+    delete from pgboss.job where name = 'order-mark-paid-dlq' and state = 'created' returning data
+  ) insert into pgboss.job (name, data) select 'order-mark-paid', data from moved"
+```
+
+Deliveries are deduplicated on the consumer side: order-service records each
+`x-event-id` (the job id, stable across retries) in its `processed_events`
+inbox table, so a redelivered job is a 200 no-op — no duplicate `order.updated`
+events.
 
 ## Troubleshooting
 

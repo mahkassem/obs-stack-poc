@@ -41,18 +41,46 @@ assert.equal(
   "amount snapshots product price x qty"
 );
 
+// Payments are async now: poll until the outbox worker settles the state.
+async function until<T>(fn: () => Promise<T | undefined>, what: string, ms = 15000): Promise<T> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const result = await fn();
+    if (result !== undefined) return result;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+const paymentById = async (id: number) => {
+  const { body } = await call("/payments", { headers: authed() });
+  return body.payments.find((p: { id: number }) => p.id === id);
+};
+
 const missing = await call("/payments", post({ orderId: 999999 }));
-assert.equal(missing.status, 404, "paying a nonexistent order returns 404");
+assert.equal(missing.status, 202, "payment accepted before order validation");
+await until(
+  async () => ((await paymentById(missing.body.id))?.status === "failed" ? true : undefined),
+  "payment for nonexistent order to fail"
+);
 
 const payment = await call("/payments", post({ orderId: order.body.id }));
-assert.equal(payment.status, 201, "payment created");
-assert.equal(payment.body.status, "succeeded", "fake PSP always succeeds");
-assert.equal(payment.body.amount_cents, order.body.amount_cents);
+assert.equal(payment.status, 202, "payment accepted");
+assert.equal(payment.body.status, "pending", "payment starts pending");
 
-const after = await call("/orders", { headers: authed() });
-const paid = after.body.orders.find(
-  (o: { id: number }) => o.id === order.body.id
-);
+const paid = await until(async () => {
+  const { body } = await call("/orders", { headers: authed() });
+  const o = body.orders.find((o: { id: number; status: string }) => o.id === order.body.id);
+  return o?.status === "paid" ? o : undefined;
+}, "order to flip to paid");
 assert.equal(paid.status, "paid", "payment flipped the order to paid");
+
+const settled = await until(
+  async () => {
+    const p = await paymentById(payment.body.id);
+    return p?.status === "succeeded" ? p : undefined;
+  },
+  "payment to succeed"
+);
+assert.equal(settled.amount_cents, order.body.amount_cents, "amount copied from the order");
 
 console.log("payment smoke: all checks passed");

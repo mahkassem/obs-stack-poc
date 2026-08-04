@@ -12,8 +12,8 @@ How the blackbox stack fits together. For running it, see the
 | api-gateway | 4000 | — | Path-rewriting reverse proxy ([http-proxy-middleware](../blackbox/services/api-gateway/src/index.ts)); no body parsing, streams through |
 | auth-service | 4001 | auth_db | Register/login (bcrypt), issues HS256 JWTs |
 | product-service | 4002 | product_db | Product catalog; seeds 3 demo products on first boot |
-| order-service | 4003 | order_db | Creates orders (snapshots price from product-service), publishes events |
-| payment-service | 4004 | payment_db | Fake payment (always succeeds), flips order to `paid`, publishes events |
+| order-service | 4003 | order_db | Creates orders (snapshots price from product-service); outbox publisher + inbox for status updates |
+| payment-service | 4004 | payment_db | Fake payment (async, always succeeds); outbox job flips the order to `paid` with retries |
 | realtime-service | 4005 | — | socket.io; subscribes to Redis `events`, fans out to per-user rooms |
 
 Plus infrastructure: 4× Postgres 16 (database-per-service), Redis 7 (pub/sub
@@ -46,9 +46,9 @@ flowchart LR
     GW --> OR[order-service :4003]
     GW --> PA[payment-service :4004]
     OR -->|"GET /products/:id (price snapshot)"| PR
-    PA -->|"PATCH /orders/:id/status (x-internal-token)"| OR
-    OR -->|publish| RD[(Redis 'events')]
-    PA -->|publish| RD
+    PA -->|"PATCH /orders/:id/status (async job, x-event-id)"| OR
+    OR -->|"outbox job → publish"| RD[(Redis 'events')]
+    PA -->|"outbox job → publish"| RD
     RD -->|subscribe| RT
     AU --- ADB[(auth_db)]
     PR --- PDB[(product_db)]
@@ -66,14 +66,41 @@ Only two, both plain `fetch`:
 
 1. **order → product**: `POST /orders` fetches `GET /products/:id` to snapshot
    the current price into `amount_cents` (orders don't drift when prices change).
-2. **payment → order**: `POST /payments` calls `PATCH /orders/:id/status` to
-   flip the order to `paid`. This endpoint is guarded by `requireInternal`
-   ([auth.ts](../blackbox/services/_shared/auth.ts)) — a shared
-   `x-internal-token` header, not a user JWT.
+2. **payment → order**: an `order-mark-paid` outbox job (not the request
+   handler) calls `PATCH /orders/:id/status` to flip the order to `paid`, with
+   retries and a dead-letter queue. The endpoint is guarded by
+   `requireInternal` ([auth.ts](../blackbox/services/_shared/auth.ts)) — a
+   shared `x-internal-token` header, not a user JWT — and dedupes deliveries
+   via the `x-event-id` header (see below).
+
+## Outbox / inbox (pg-boss)
+
+Anything that must happen *because* a row changed — publishing an event,
+calling another service — goes through a [pg-boss](https://github.com/timgit/pg-boss)
+job enqueued **in the same Postgres transaction** as the business write
+([\_shared/outbox.ts](../blackbox/services/_shared/outbox.ts), `withOutboxTx`).
+Commit and the job is delivered (at-least-once, with retries); roll back and
+it never existed. pg-boss keeps its `pgboss` schema inside the owning
+service's own database — no extra infrastructure.
+
+- **Retry policy**: 5 attempts, exponential backoff from 2s (~1 min total),
+  then the job moves to a `*-dlq` dead-letter queue (`RETRIES` in outbox.ts).
+- **Outbox queues**: `publish-event` (order + payment, does the actual Redis
+  `PUBLISH`) and `order-mark-paid` (payment → order PATCH).
+- **Inbox**: order-service's `PATCH /orders/:id/status` inserts the caller's
+  `x-event-id` (the pg-boss job id — stable across retries) into
+  `processed_events` in the same transaction as the update. A redelivered job
+  hits the primary key, skips the update, and returns 200 — exactly-once
+  effect on at-least-once delivery.
+- **Payment flow is async**: `POST /payments` commits a `pending` payment +
+  the `order-mark-paid` job and returns **202**. The worker flips the order,
+  then (in a second outbox tx) marks the payment `succeeded` and publishes
+  `payment.succeeded`. A 404 from order-service marks the payment `failed`
+  without retrying. The UI catches up via the websocket events.
 
 ## Events (Redis pub/sub → websockets)
 
-order-service and payment-service `PUBLISH` JSON to a single Redis channel
+The `publish-event` worker `PUBLISH`es JSON to a single Redis channel
 `events`:
 
 ```json
@@ -89,7 +116,7 @@ socket.io handshake carries the JWT (`auth.token`), and the connection is
 rejected if it doesn't verify.
 
 The `otel` field carries the publisher's trace context so the trace survives
-the pub/sub hop (see below).
+the outbox and pub/sub hops (see below).
 
 ## Data
 
@@ -98,11 +125,13 @@ Database-per-service; each owning service has a `schema.sql` applied at boot
 
 - [auth-service/schema.sql](../blackbox/services/auth-service/schema.sql) — `users` (unique email, bcrypt hash)
 - [product-service/schema.sql](../blackbox/services/product-service/schema.sql) — `products` (`price_cents`, `stock`)
-- [order-service/schema.sql](../blackbox/services/order-service/schema.sql) — `orders` (`status`: `pending` → `paid`)
-- [payment-service/schema.sql](../blackbox/services/payment-service/schema.sql) — `payments` (`status`: always `succeeded`)
+- [order-service/schema.sql](../blackbox/services/order-service/schema.sql) — `orders` (`status`: `pending` → `paid`) + `processed_events` (the inbox)
+- [payment-service/schema.sql](../blackbox/services/payment-service/schema.sql) — `payments` (`status`: `pending` → `succeeded`/`failed`)
 
 Cross-service references (`orders.user_id`, `payments.order_id`) are plain
-integers — no foreign keys across databases, by definition.
+integers — no foreign keys across databases, by definition. order_db and
+payment_db additionally hold pg-boss's `pgboss` schema (job queues, created
+automatically at boot).
 
 ## Observability
 
@@ -124,19 +153,26 @@ of this in action with screenshots from a real run.)
   is the hub. `tagUser()` (called from `requireAuth`) puts `user.id` on the
   active span; `tagOrder()` puts `order.id` on it and stashes it for the access
   log.
-- **Across the Redis hop**: publishers call `eventContext()`
-  (`propagation.inject`) to embed the trace context in the event payload;
-  realtime-service wraps its fanout in `continueEvent()` (`propagation.extract`
-  + a CONSUMER span). One trace covers browser → gateway → order → payment →
-  Redis → websocket fanout.
+- **Across async hops**: producers call `eventContext()`
+  (`propagation.inject`) to embed the trace context in job/event payloads;
+  outbox workers (`workOutbox`) and realtime-service resume it via
+  `continueEventAsync()`/`continueEvent()` (`propagation.extract` + a CONSUMER
+  span). One trace covers browser → gateway → payment → `order-mark-paid` job
+  (each retry a span, failures as exception events) → order → `publish-event`
+  job → Redis → websocket fanout.
+- **Errors**: `recordError()` in `_shared/otel.ts` attaches the exception to
+  the active span (`recordException` + ERROR status → visible/queryable in
+  Tempo) and emits a JSON error log line carrying `trace_id`.
 
 ### Logs
 
 The `observability` middleware in `_shared/otel.ts` emits exactly one JSON
 line per request — `msg`, `method`, `path`, `status`, `duration_ms`,
 `trace_id`, `span_id`, `user_id`, `order_id` — and skips `/healthz` so probes
-don't drown the signal. Promtail ships all container stdout to Loki; Grafana
-derived fields turn `trace_id` into a click-through to Tempo.
+don't drown the signal. Errors and failed jobs get a `msg: "error"` /
+`msg: "job_failed"` line with `trace_id` via `recordError()`. Promtail ships
+all container stdout to Loki; Grafana derived fields turn `trace_id` into a
+click-through to Tempo.
 
 ### Metrics
 
@@ -150,9 +186,14 @@ derived fields turn `trace_id` into a click-through to Tempo.
   powers Grafana's service graph.
 - Prometheus also scrapes node-exporter, redis-exporter, one postgres-exporter
   per DB, and (k8s only) kubelet cAdvisor + kube-state-metrics.
+- The outbox emits the repo's first hand-written app metrics via the OTel
+  metrics API (`_shared/otel.ts`): `outbox_jobs_total{queue,result}` and
+  `outbox_queue_depth{queue,state}` (fed from pg-boss's `monitor-states`).
+  DLQ size is just `outbox_queue_depth{queue=~".+-dlq", state="created"}`.
 - Grafana provisions all datasources (Prometheus, Loki, Tempo, Redis, the 4
-  Postgres DBs) and two dashboards from
-  [observability/grafana/provisioning/](../blackbox/observability/grafana/provisioning/).
+  Postgres DBs) and three dashboards from
+  [observability/grafana/provisioning/](../blackbox/observability/grafana/provisioning/),
+  including [outbox-health.json](../blackbox/observability/grafana/dashboards/outbox-health.json).
 
 ## Deploy targets
 

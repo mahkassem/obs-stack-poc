@@ -8,3 +8,9 @@ CREATE TABLE IF NOT EXISTS orders (
   status       TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid')),
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Inbox: dedupes internal events (x-event-id) so redelivered jobs are no-ops.
+CREATE TABLE IF NOT EXISTS processed_events (
+  event_id     UUID PRIMARY KEY,
+  processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

@@ -55,6 +55,7 @@ configMapGenerator:
     namespace: blackbox
     files:
       - observability/dashboards/infra-health.json
+      - observability/dashboards/outbox-health.json
       - observability/dashboards/tracing.json
 
 patches:
