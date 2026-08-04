@@ -45,6 +45,42 @@ cd services/auth-service    && npx tsx test.mts   # register/login/me
 cd services/payment-service && npx tsx test.mts   # payment -> order status flip
 ```
 
+## Observability (Grafana + OTel + Tempo + Loki + Prometheus)
+
+`docker compose up` also starts the full observability stack — open
+**http://localhost:3000** (Grafana, anonymous admin, no login).
+
+- **Tracing** — every Node service loads OpenTelemetry zero-code via
+  `NODE_OPTIONS=--require @opentelemetry/auto-instrumentations-node/register`
+  (express, http/fetch, pg, ioredis, socket.io auto-instrumented). Spans carry
+  `user.id` (tagged in `_shared/auth.ts`) and `order.id` (tagged via
+  `tagOrder()` where known). Traces flow OTLP → otel-collector → **Tempo**.
+- **Service graph** — Tempo's metrics-generator emits service-graph + span (RED)
+  metrics and remote-writes them to Prometheus; Grafana's Tempo datasource is
+  wired to it (Explore → Tempo → Service Graph, or the tracing dashboard).
+- **Logs** — Promtail ships all container stdout to **Loki**, labelled by compose
+  service. Services emit one JSON access log per request with `trace_id`,
+  `span_id`, `user_id`, `order_id`; Grafana derived fields link log ↔ trace.
+- **Metrics** — Prometheus scrapes the collector (service metrics + per-container
+  CPU/mem via its `docker_stats` receiver — the signals scaling reacts to),
+  node-exporter (host), one postgres-exporter per DB, and redis-exporter.
+  http://localhost:9090
+- **Grafana datasources** — Prometheus, Loki, Tempo, the 4 Postgres DBs, and
+  Redis are all provisioned (`observability/grafana/provisioning/`).
+- **Dashboards** — folder *Blackbox*: “Infra health & scaling” and
+  “Tracing (RED + service graph)”.
+
+The same stack runs on Kubernetes (`k8s/observability/`, applied by
+`kubectl apply -k k8s/`): plain manifests for the collector, Tempo, Loki,
+Promtail (DaemonSet), Prometheus (also scrapes kubelet cAdvisor for pod
+CPU/mem), kube-state-metrics (HPA/replica state), the DB/redis exporters and
+Grafana. The node services get their OTel env from one kustomize patch
+(`OTEL_SERVICE_NAME` = the pod's `app` label). Grafana: **http://grafana.localhost**,
+Prometheus: **http://prometheus.localhost** via the ingress.
+`ponytail:` obs storage is emptyDir (nothing survives pod restarts) and the
+tempo/loki/datasource configs are copies of `observability/*` — kustomize can't
+load files outside its root; keep them in sync.
+
 > Behind a TLS-intercepting proxy? Drop its CA bundle at `blackbox/extra-ca.crt`
 > (gitignored) — every Dockerfile picks it up for `npm install` if present.
 
@@ -58,6 +94,11 @@ kubectl config use-context kind-blackbox
 # nginx ingress controller for kind
 kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
 kubectl wait -n ingress-nginx --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=120s
+
+# metrics-server (the HPAs need it; --kubelet-insecure-tls for kind's self-signed kubelets)
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+kubectl -n kube-system patch deployment metrics-server --type json \
+  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
 
 # build + load the 7 images
 cd ../..

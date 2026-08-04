@@ -2,6 +2,7 @@
 // This file is shared verbatim by every service (copied into each image).
 // ponytail: symmetric HS256 shared secret; swap for JWKS if services diverge.
 import crypto from "node:crypto";
+import { tagUser } from "./otel";
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev-jwt-secret";
 
@@ -67,7 +68,9 @@ export function requireAuth(req: Req, res: Res, next: Next): void {
     return;
   }
   try {
-    (req as Req & { user: AuthUser }).user = verifyToken(token);
+    const user = verifyToken(token);
+    (req as Req & { user: AuthUser }).user = user;
+    tagUser(user.id);
     next();
   } catch {
     res.status(401).json({ error: "invalid token" });

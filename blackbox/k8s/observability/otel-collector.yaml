@@ -1,0 +1,49 @@
+# OTLP ingest for all services — traces to Tempo, metrics exposed for
+# Prometheus. Config comes from the otel-collector-config configMapGenerator
+# (k8s/observability/otel-collector-config.yaml). Container CPU/mem on k8s
+# comes from kubelet cAdvisor (scraped by Prometheus), not a collector receiver.
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  namespace: blackbox
+spec:
+  selector:
+    app: otel-collector
+  ports:
+    - { name: otlp-grpc, port: 4317 }
+    - { name: otlp-http, port: 4318 }
+    - { name: self-metrics, port: 8888 }
+    - { name: exporter, port: 8889 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: blackbox
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+    spec:
+      containers:
+        - name: otel-collector
+          image: otel/opentelemetry-collector-contrib:0.114.0
+          args: ["--config=/etc/otelcol/otel-collector-config.yaml"]
+          ports:
+            - containerPort: 4317
+            - containerPort: 4318
+            - containerPort: 8888
+            - containerPort: 8889
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otelcol
+      volumes:
+        - name: config
+          configMap:
+            name: otel-collector-config

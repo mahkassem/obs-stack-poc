@@ -1,6 +1,7 @@
 import express, { type Request, type Response } from "express";
 import Redis from "ioredis";
 import { authedUser, requireAuth, requireInternal } from "../../_shared/auth";
+import { observability, tagOrder } from "../../_shared/otel";
 import { initDb, pool } from "./db";
 
 const PORT = Number(process.env.PORT || 4003);
@@ -9,6 +10,7 @@ const redis = new Redis(process.env.REDIS_URL || "redis://localhost:6379");
 
 const app = express();
 app.use(express.json());
+app.use(observability);
 
 const wrap =
   (fn: (req: Request, res: Response) => Promise<unknown>) =>
@@ -51,6 +53,7 @@ app.post(
        VALUES ($1, $2, $3, $4) RETURNING *`,
       [user.id, productId, quantity, amountCents]
     );
+    tagOrder(res, rows[0].id);
     publish("order.created", user.id, { order: rows[0], productName: product.name });
     return res.status(201).json(rows[0]);
   })
@@ -78,6 +81,7 @@ app.patch(
     if (status !== "paid" || !userId) {
       return res.status(400).json({ error: "status='paid' and userId required" });
     }
+    tagOrder(res, req.params.id as string);
     const { rows } = await pool.query(
       "UPDATE orders SET status = $1 WHERE id = $2 AND user_id = $3 RETURNING *",
       [status, req.params.id, userId]

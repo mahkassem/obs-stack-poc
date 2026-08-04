@@ -1,11 +1,13 @@
 import express, { type Request, type Response } from "express";
 import bcrypt from "bcryptjs";
 import { authedUser, requireAuth, signToken } from "../../_shared/auth";
+import { observability } from "../../_shared/otel";
 import { initDb, pool } from "./db";
 
 const PORT = Number(process.env.PORT || 4001);
 const app = express();
 app.use(express.json());
+app.use(observability);
 
 const wrap =
   (fn: (req: Request, res: Response) => Promise<unknown>) =>

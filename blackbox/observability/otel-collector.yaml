@@ -1,0 +1,43 @@
+# Single ingest point for all services (OTLP) — traces go to Tempo, metrics are
+# exposed for Prometheus to scrape.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+  # Per-container CPU/memory/network via the Docker API — works on Docker
+  # Desktop too, where cAdvisor can't resolve container metadata.
+  docker_stats:
+    endpoint: unix:///var/run/docker.sock
+    api_version: "1.40" # modern daemons reject the receiver's 1.25 default
+    collection_interval: 15s
+    container_labels_to_metric_labels:
+      com.docker.compose.service: compose_service
+
+processors:
+  batch:
+
+exporters:
+  otlphttp/tempo:
+    endpoint: http://tempo:4318
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    resource_to_telemetry_conversion:
+      enabled: true # service_name etc. become labels
+
+service:
+  telemetry:
+    metrics:
+      address: 0.0.0.0:8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/tempo]
+    metrics:
+      receivers: [otlp, docker_stats]
+      processors: [batch]
+      exporters: [prometheus]
