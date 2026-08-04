@@ -10,6 +10,8 @@
 interface Span {
   spanContext(): { traceId: string; spanId: string };
   setAttribute(key: string, value: string | number): unknown;
+  recordException(err: unknown): void;
+  setStatus(status: { code: number; message?: string }): void;
   end(): void;
 }
 const { trace, context, propagation, SpanKind } = require("@opentelemetry/api") as {
@@ -18,7 +20,7 @@ const { trace, context, propagation, SpanKind } = require("@opentelemetry/api") 
     getTracer(name: string): { startSpan(name: string, opts: { kind: number }, ctx: unknown): Span };
     setSpan(ctx: unknown, span: Span): unknown;
   };
-  context: { active(): unknown; with(ctx: unknown, fn: () => void): void };
+  context: { active(): unknown; with<T>(ctx: unknown, fn: () => T): T };
   propagation: {
     inject(ctx: unknown, carrier: Record<string, string>): void;
     extract(ctx: unknown, carrier: Record<string, unknown>): unknown;
@@ -71,6 +73,38 @@ export function continueEvent(name: string, carrier: Record<string, unknown>, fn
   }
 }
 
+// Async sibling of continueEvent — job workers need to await inside the span.
+export async function continueEventAsync<T>(
+  name: string,
+  carrier: Record<string, unknown>,
+  fn: () => Promise<T>
+): Promise<T> {
+  const ctx = propagation.extract(context.active(), carrier);
+  const span = trace.getTracer("blackbox").startSpan(name, { kind: SpanKind.CONSUMER }, ctx);
+  try {
+    return await context.with(trace.setSpan(ctx, span), fn);
+  } finally {
+    span.end();
+  }
+}
+
+// Record an error on the active span (visible in Tempo) AND emit one JSON
+// stderr line whose trace_id matches the Loki→Tempo derived-field regex.
+export function recordError(err: unknown, extra: Record<string, unknown> = {}): void {
+  const span = trace.getActiveSpan();
+  span?.recordException(err);
+  span?.setStatus({ code: 2, message: String((err as Error)?.message ?? err) }); // 2 = ERROR
+  const sc = span?.spanContext();
+  console.error(
+    JSON.stringify({
+      msg: "error",
+      error: String((err as Error)?.stack ?? err),
+      trace_id: sc?.traceId,
+      span_id: sc?.spanId,
+      ...extra,
+    })
+  );
+}
 export function observability(req: ObsReq, res: ObsRes, next: () => void): void {
   if ((req.originalUrl ?? req.url) === "/healthz") return next(); // probes drown out real logs
   const span = trace.getActiveSpan();

@@ -108,15 +108,18 @@ Errors: `400` bad input, `404` product not found, `502` product-service unavaila
 
 ### PATCH /orders/:id/status 🔧 (internal only, not routed via gateway)
 
-Called by payment-service with `x-internal-token`. Body:
+Called by payment-service's `order-mark-paid` outbox worker with
+`x-internal-token`, plus an idempotency header `x-event-id` (the pg-boss job
+id — stable across retries). Body:
 
 ```json
 { "status": "paid", "userId": 1 }
 ```
 
-`200` with the updated order; publishes `order.updated`. Errors: `400` (only
-`status="paid"` is accepted), `403` bad internal token, `404` order not found
-for that user.
+`200` with the updated order; publishes `order.updated`. A replayed
+`x-event-id` is a no-op: `200` with the current row, no second event (inbox
+dedup via the `processed_events` table). Errors: `400` (only `status="paid"`
+is accepted), `403` bad internal token, `404` order not found for that user.
 
 ## payment-service
 
@@ -126,18 +129,23 @@ for that user.
 { "orderId": 1 }
 ```
 
-Fake payment — always succeeds (no real PSP). Flips the order to `paid` via
-order-service's internal endpoint, records the payment, publishes
-`payment.succeeded`.
+Fake payment, **asynchronous**: commits a `pending` payment row and an
+`order-mark-paid` outbox job in one transaction, then returns immediately.
+The job flips the order via order-service's internal endpoint (retries with
+backoff, dead-letters after 5 attempts), marks the payment `succeeded` with
+the order's `amount_cents`, and publishes `payment.succeeded`. If the order
+doesn't exist for that user the payment ends up `failed` (no retry).
 
-`201`:
+`202`:
 
 ```json
-{ "id": 1, "order_id": 1, "user_id": 1, "amount_cents": 17800, "status": "succeeded", "created_at": "..." }
+{ "id": 1, "order_id": 1, "user_id": 1, "amount_cents": 0, "status": "pending", "created_at": "..." }
 ```
 
-Errors: `400` missing orderId, `404` order not found for user, `502`
-order-service unavailable.
+`amount_cents` is filled in when the payment settles; watch `order.updated` /
+`payment.succeeded` on the websocket or poll `GET /api/payments`. Errors:
+`400` missing orderId. There is no synchronous `404`/`502` anymore — delivery
+problems surface as retries, then a `failed` payment or a dead-lettered job.
 
 ### GET /api/payments 🔒
 

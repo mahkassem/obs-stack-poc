@@ -81,7 +81,15 @@ breaks — same style, no frameworks.
   path. Add one when you take a shortcut; don't "fix" existing ones without
   reason.
 - **Error handling**: each service uses the small `wrap()` helper so async
-  handler failures become a logged `500 {"error": "internal error"}`.
+  handler failures become a `500 {"error": "internal error"}`, recorded via
+  `recordError()` (span exception + JSON error log with `trace_id`).
+- **Outbox**: writes that must emit an event or call another service go
+  through `withOutboxTx()` from
+  [\_shared/outbox.ts](../blackbox/services/_shared/outbox.ts) — the pg-boss
+  job commits or rolls back with the business write. Workers use
+  `workOutbox()` (trace continuation + metrics + retry/DLQ semantics for
+  free). Consumers of internal calls dedupe on `x-event-id` (see
+  order-service's `processed_events` inbox table).
 - **Every service**: `GET /healthz` (used by compose healthchecks and k8s
   probes; the access-log middleware skips it), one JSON access log per request
   via the shared `observability` middleware, multi-stage Dockerfile.
@@ -103,8 +111,12 @@ breaks — same style, no frameworks.
    patches auto-inject resource requests and OTel env (service name comes from
    the `app` label, so label it correctly). Add it to
    [hpa.yaml](../blackbox/k8s/hpa.yaml) if it should autoscale.
-6. If it publishes events, reuse the `publish()` pattern from order-service
-   (include `otel: eventContext()` so traces survive the hop).
+6. If it publishes events or calls other services on commit, use the outbox:
+   `startOutbox()` + `withOutboxTx()` + `workOutbox()` from
+   [\_shared/outbox.ts](../blackbox/services/_shared/outbox.ts) (add
+   `pg-boss` and `@opentelemetry/exporter-metrics-otlp-http` to the service's
+   package.json; include `otel: eventContext()` in job data so traces survive
+   the hop). pg-boss creates its schema in the service's own DB at boot.
 
 ## The one footgun
 

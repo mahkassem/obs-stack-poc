@@ -1,13 +1,16 @@
 import express, { type Request, type Response } from "express";
 import Redis from "ioredis";
 import { authedUser, requireAuth } from "../../_shared/auth";
-import { eventContext, observability, tagOrder } from "../../_shared/otel";
+import { eventContext, observability, recordError, tagOrder } from "../../_shared/otel";
+import { RETRIES, startOutbox, withOutboxTx, workOutbox, type Boss } from "../../_shared/outbox";
 import { initDb, pool } from "./db";
 
 const PORT = Number(process.env.PORT || 4004);
 const ORDER_URL = process.env.ORDER_URL || "http://localhost:4003";
 const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN || "dev-internal-token";
 const redis = new Redis(process.env.REDIS_URL || "redis://localhost:6379");
+
+let boss: Boss;
 
 const app = express();
 app.use(express.json());
@@ -17,19 +20,16 @@ const wrap =
   (fn: (req: Request, res: Response) => Promise<unknown>) =>
   (req: Request, res: Response) =>
     fn(req, res).catch((err) => {
-      console.error(err);
+      recordError(err);
       res.status(500).json({ error: "internal error" });
     });
-
-function publish(type: string, userId: number, data: Record<string, unknown>): void {
-  redis
-    .publish("events", JSON.stringify({ type, userId, data, at: new Date().toISOString(), otel: eventContext() }))
-    .catch((err) => console.error("redis publish failed", err));
-}
 
 app.get("/healthz", (_req, res) => res.json({ ok: true, service: "payment" }));
 
 // ponytail: fake payment, always succeeds — no real PSP.
+// Async now: 202 + pending payment; the order-mark-paid job (committed in the
+// same tx as the payment row) flips the order with retries and finishes the
+// payment. The UI hears about it via the order.updated / payment.succeeded events.
 app.post(
   "/payments",
   requireAuth,
@@ -39,30 +39,22 @@ app.post(
     if (!orderId) return res.status(400).json({ error: "orderId required" });
     tagOrder(res, orderId);
 
-    // Flip the order to paid via order-service's internal endpoint.
-    const orderRes = await fetch(`${ORDER_URL}/orders/${orderId}/status`, {
-      method: "PATCH",
-      headers: {
-        "content-type": "application/json",
-        "x-internal-token": INTERNAL_TOKEN,
-      },
-      body: JSON.stringify({ status: "paid", userId: user.id }),
+    // ponytail: no upfront order validation — the worker discovers 404s.
+    const payment = await withOutboxTx(pool, boss, async (client, enqueue) => {
+      const { rows } = await client.query(
+        `INSERT INTO payments (order_id, user_id, amount_cents, status)
+         VALUES ($1, $2, 0, 'pending') RETURNING *`,
+        [orderId, user.id]
+      );
+      await enqueue("order-mark-paid", {
+        paymentId: rows[0].id,
+        orderId,
+        userId: user.id,
+        otel: eventContext(),
+      });
+      return rows[0];
     });
-    if (orderRes.status === 404) {
-      return res.status(404).json({ error: "order not found for user" });
-    }
-    if (!orderRes.ok) {
-      return res.status(502).json({ error: "order-service unavailable" });
-    }
-    const order = (await orderRes.json()) as { id: number; amount_cents: number };
-
-    const { rows } = await pool.query(
-      `INSERT INTO payments (order_id, user_id, amount_cents)
-       VALUES ($1, $2, $3) RETURNING *`,
-      [order.id, user.id, order.amount_cents]
-    );
-    publish("payment.succeeded", user.id, { payment: rows[0], orderId: order.id });
-    return res.status(201).json(rows[0]);
+    return res.status(202).json(payment);
   })
 );
 
@@ -79,6 +71,54 @@ app.get(
   })
 );
 
-initDb().then(() => {
+initDb().then(async () => {
+  boss = await startOutbox({
+    "publish-event-dlq": {},
+    "order-mark-paid-dlq": {},
+    "publish-event": { ...RETRIES, deadLetter: "publish-event-dlq" },
+    "order-mark-paid": { ...RETRIES, deadLetter: "order-mark-paid-dlq" },
+  });
+
+  workOutbox(boss, "publish-event", async (job) => {
+    await redis.publish("events", JSON.stringify({ ...job.data, at: new Date().toISOString() }));
+  });
+
+  workOutbox(boss, "order-mark-paid", async (job) => {
+    const { paymentId, orderId, userId } = job.data as {
+      paymentId: number;
+      orderId: number;
+      userId: number;
+    };
+    const r = await fetch(`${ORDER_URL}/orders/${orderId}/status`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        "x-internal-token": INTERNAL_TOKEN,
+        "x-event-id": job.id, // stable across retries → order-service inbox dedup key
+      },
+      body: JSON.stringify({ status: "paid", userId }),
+    });
+    if (r.status === 404) {
+      // Permanent failure: no such order for this user — don't retry.
+      await pool.query("UPDATE payments SET status = 'failed' WHERE id = $1", [paymentId]);
+      return;
+    }
+    if (!r.ok) throw new Error(`order-service returned ${r.status}`); // → retry → DLQ
+    const order = (await r.json()) as { amount_cents: number };
+    // Outbox again: payment result + payment.succeeded event, all-or-nothing.
+    await withOutboxTx(pool, boss, async (client, enqueue) => {
+      await client.query(
+        "UPDATE payments SET status = 'succeeded', amount_cents = $1 WHERE id = $2",
+        [order.amount_cents, paymentId]
+      );
+      await enqueue("publish-event", {
+        type: "payment.succeeded",
+        userId,
+        data: { paymentId, orderId, amount_cents: order.amount_cents },
+        otel: eventContext(),
+      });
+    });
+  });
+
   app.listen(PORT, () => console.log(`payment-service listening on :${PORT}`));
 });
