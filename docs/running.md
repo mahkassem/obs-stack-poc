@@ -162,6 +162,77 @@ scale-down back to 2 (replica counts come from kube-state-metrics):
 
 ![Infra dashboard during an HPA scale-up](images/grafana-infra-dashboard.png)
 
+## Load testing (k6)
+
+[blackbox/load/order-flow.js](../blackbox/load/order-flow.js) drives the
+**full purchase flow** — register (setup only), create order, pay, then poll
+until the outbox worker settles the order to `paid`. That last step is the
+point: a plain RPS test only proves the HTTP layer; this one measures the
+async **unit of work** end to end (`order_settlement_ms`) and fails its
+thresholds if orders don't settle.
+
+```bash
+brew install k6
+k6 run blackbox/load/order-flow.js          # k8s ingress (default)
+```
+
+`BASE_URL=http://localhost:8080/api` targets compose instead; `VUS=40` scales
+the virtual users (default 20). Profile: ramp 1m → sustain 3m → drain 30s.
+Thresholds: `http_req_failed < 1%`, settlement p95 < 5s, settlement failures
+(not paid within 15s) < 1%. Watch the **Outbox health** and **Infra health &
+scaling** dashboards while it runs.
+
+### What a real run found (20 VUs, kind cluster)
+
+The first run **failed its settlement thresholds** — and that was the test
+doing its job. The HTTP layer was fine (62.7 req/s, 0% errors, p95 46ms;
+HPAs scaled api-gateway and order-service 2→5, CPU normalized 183%→66%). But
+pg-boss workers were running defaults — batch size 1, ~2s polling ≈ 0.5
+jobs/s per pod — so the queues backed up and 82% of orders missed the 15s
+settlement window (p95 14s):
+
+![Outbox dashboard: baseline backlog climbing](images/grafana-outbox-load-baseline.png)
+
+Crucially, **nothing was lost**: after the load stopped, the backlog drained
+and the audit came back clean — every paid order had exactly one succeeded
+payment with the right amount, zero dead letters, zero retries. The unit of
+work degraded in *latency*, never in *consistency*.
+
+The fix was worker throughput, not more replicas (workers were poll-bound,
+not CPU-bound): `workOutbox` now fetches batches of 25 with 0.5s polling
+(`_shared/outbox.ts`). Same test, tuned workers:
+
+| | baseline (defaults) | tuned (batch 25 / 0.5s poll) |
+|---|---|---|
+| purchase cycles completed | 322 | **4,916** |
+| orders settled / s | 0.21 | **18.1** |
+| settlement avg / p95 | 7.8s / 14.0s | **324ms / 559ms** |
+| settlement failures | 81.7% | **0%** |
+| HTTP failures | 0% | 0% (74 req/s) |
+| thresholds | ✗ failed | ✓ passed |
+
+The dashboard captured the whole story in one frame — the baseline backlog
+plateau, the cliff when the tuned workers deployed and drained it, then the
+tuned run holding queue depth at ~0 with ~10x job throughput:
+
+![Outbox dashboard: backlog drained by tuned workers](images/grafana-outbox-load-tuned.png)
+
+Both load waves from the infra side — CPU spikes, HPAs scaling 2→5 (all
+three of api-gateway/order/payment hit 5/5 in the tuned run), Postgres commit
+rate peaking ~125 tx/s:
+
+![Infra dashboard across both load waves](images/grafana-infra-load-test.png)
+
+Post-run consistency audit (the invariant the outbox/inbox must hold under
+load — run the same queries yourself via psql):
+
+```
+paid orders == succeeded payments   5,254 == 5,254
+payments with amount_cents = 0      0
+dead-lettered jobs                  0
+jobs that needed a retry            0
+```
+
 ## ArgoCD (GitOps)
 
 ### Install and log in
