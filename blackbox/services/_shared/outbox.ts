@@ -120,17 +120,28 @@ export async function withOutboxTx<T>(
 
 // work() wrapper: resumes the producer's trace and counts completed/failed.
 // A throw fails the job, which pg-boss retries and eventually dead-letters.
+// Batch + sub-second polling: the defaults (batchSize 1, ~2s poll) cap each
+// worker at ~0.5 jobs/s, which a 20-VU load test overwhelmed. pg-boss settles
+// batch outcomes together, so one bad job retries its whole batch — safe here
+// because consumers dedupe (inbox) and replays are idempotent, the
+// at-least-once contract this design already assumes.
 export function workOutbox(boss: Boss, queue: string, handler: (job: Job) => Promise<void>): void {
-  void boss.work(queue, {}, async ([job]) =>
-    continueEventAsync(queue, (job.data.otel as Record<string, unknown>) ?? {}, async () => {
-      try {
-        await handler(job);
-        jobsProcessed.add(1, { queue, result: "completed" });
-      } catch (err) {
-        jobsProcessed.add(1, { queue, result: "failed" });
-        recordError(err, { msg: "job_failed", queue, job_id: job.id }); // inside the span → trace_id on the line
-        throw err;
-      }
-    })
-  );
+  void boss.work(queue, { batchSize: 25, pollingIntervalSeconds: 0.5 }, async (jobs) => {
+    const failures: unknown[] = [];
+    await Promise.all(
+      jobs.map((job) =>
+        continueEventAsync(queue, (job.data.otel as Record<string, unknown>) ?? {}, async () => {
+          try {
+            await handler(job);
+            jobsProcessed.add(1, { queue, result: "completed" });
+          } catch (err) {
+            jobsProcessed.add(1, { queue, result: "failed" });
+            recordError(err, { msg: "job_failed", queue, job_id: job.id }); // inside the span → trace_id on the line
+            failures.push(err);
+          }
+        })
+      )
+    );
+    if (failures.length > 0) throw failures[0];
+  });
 }
