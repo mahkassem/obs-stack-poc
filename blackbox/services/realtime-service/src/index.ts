@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import Redis from "ioredis";
 import { Server } from "socket.io";
 import { verifyToken, type AuthUser } from "../../_shared/auth";
+import { continueEvent } from "../../_shared/otel";
 
 const PORT = Number(process.env.PORT || 4005);
 const REDIS_URL = process.env.REDIS_URL || "redis://localhost:6379";
@@ -42,8 +43,13 @@ const sub = new Redis(REDIS_URL);
 sub.subscribe("events").then(() => console.log("subscribed to events channel"));
 sub.on("message", (_channel, raw) => {
   try {
-    const event = JSON.parse(raw) as { userId?: number };
-    if (event.userId) io.to(`user:${event.userId}`).emit("event", event);
+    const event = JSON.parse(raw) as { userId?: number; otel?: Record<string, string> };
+    if (event.userId) {
+      // Continue the publisher's trace across the redis pub/sub hop.
+      continueEvent("event.fanout", event.otel ?? {}, () => {
+        io.to(`user:${event.userId}`).emit("event", event);
+      });
+    }
   } catch (err) {
     console.error("bad event payload", err);
   }

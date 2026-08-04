@@ -47,3 +47,25 @@ spec:
         - name: config
           configMap:
             name: otel-collector-config
+---
+# Browser OTel spans: same-origin /otlp/v1/traces -> collector /v1/traces.
+# (On compose the frontend nginx has the equivalent proxy location.)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: otlp
+  namespace: blackbox
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          - path: /otlp(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: otel-collector
+                port:
+                  number: 4318

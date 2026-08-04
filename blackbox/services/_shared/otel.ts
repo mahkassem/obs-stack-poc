@@ -10,9 +10,20 @@
 interface Span {
   spanContext(): { traceId: string; spanId: string };
   setAttribute(key: string, value: string | number): unknown;
+  end(): void;
 }
-const { trace } = require("@opentelemetry/api") as {
-  trace: { getActiveSpan(): Span | undefined };
+const { trace, context, propagation, SpanKind } = require("@opentelemetry/api") as {
+  trace: {
+    getActiveSpan(): Span | undefined;
+    getTracer(name: string): { startSpan(name: string, opts: { kind: number }, ctx: unknown): Span };
+    setSpan(ctx: unknown, span: Span): unknown;
+  };
+  context: { active(): unknown; with(ctx: unknown, fn: () => void): void };
+  propagation: {
+    inject(ctx: unknown, carrier: Record<string, string>): void;
+    extract(ctx: unknown, carrier: Record<string, unknown>): unknown;
+  };
+  SpanKind: { CONSUMER: number };
 };
 
 // Structural subsets of Express types, same trick as auth.ts.
@@ -41,7 +52,27 @@ export function tagOrder(res: { locals: Record<string, unknown> }, orderId: numb
   trace.getActiveSpan()?.setAttribute("order.id", id);
 }
 
+// Serialize the active trace context for embedding in an event payload, so
+// the redis pub/sub hop doesn't break the trace.
+export function eventContext(): Record<string, string> {
+  const carrier: Record<string, string> = {};
+  propagation.inject(context.active(), carrier);
+  return carrier;
+}
+
+// Run fn inside a CONSUMER span that continues the context carried by an event.
+export function continueEvent(name: string, carrier: Record<string, unknown>, fn: () => void): void {
+  const ctx = propagation.extract(context.active(), carrier);
+  const span = trace.getTracer("blackbox").startSpan(name, { kind: SpanKind.CONSUMER }, ctx);
+  try {
+    context.with(trace.setSpan(ctx, span), fn);
+  } finally {
+    span.end();
+  }
+}
+
 export function observability(req: ObsReq, res: ObsRes, next: () => void): void {
+  if ((req.originalUrl ?? req.url) === "/healthz") return next(); // probes drown out real logs
   const span = trace.getActiveSpan();
   const start = Date.now();
   res.on("finish", () => {
