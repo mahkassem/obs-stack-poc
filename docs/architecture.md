@@ -107,7 +107,8 @@ integers — no foreign keys across databases, by definition.
 ## Observability
 
 The most deliberate part of the stack. Three signals, all correlated by
-`trace_id`.
+`trace_id`. ([running.md](running.md#using-the-observability-stack) shows all
+of this in action with screenshots from a real run.)
 
 ### Tracing
 
