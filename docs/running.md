@@ -17,6 +17,33 @@ All commands run from `blackbox/` unless noted.
 
 Grafana runs with anonymous admin (no login) on both targets.
 
+Every screenshot in this guide comes from a real run of these exact steps.
+
+## The app, step by step
+
+Identical on both targets (screenshots from compose, `http://localhost:8080`).
+
+**1. Sign in** — register any email/password:
+
+![Sign-in screen](images/app-01-signin.png)
+
+**2. Browse** — three demo products are seeded on first boot; orders and the
+live event feed are empty:
+
+![Products after login](images/app-02-products.png)
+
+**3. Order** — the order appears as `pending`, and `order.created` arrives on
+the websocket feed a moment later (published by order-service through Redis,
+fanned out by realtime-service):
+
+![Pending order with first live event](images/app-03-order-pending.png)
+
+**4. Pay** — the badge flips to `paid` and two more events land
+(`order.updated`, `payment.succeeded`). This is the full loop: REST write →
+Redis pub/sub → websocket push:
+
+![Paid order with all three live events](images/app-04-paid-events.png)
+
 ## Kubernetes on kind
 
 ### 1. Create the cluster
@@ -118,9 +145,22 @@ while true; do curl -s -o /dev/null http://localhost/api/products; done
 ```
 
 Within a minute or two the loaded services scale toward 5 replicas; a few
-minutes after you stop, they scale back down to 2. The "Infra health &
-scaling" Grafana dashboard shows the same story (replica counts come from
-kube-state-metrics).
+minutes after you stop, they scale back down to 2. A real run, ~3 minutes into
+the load:
+
+```
+NAME               REFERENCE                     TARGETS        MINPODS   MAXPODS   REPLICAS
+api-gateway        Deployment/api-gateway        cpu: 49%/70%   2         5         5
+product-service    Deployment/product-service    cpu: 34%/70%   2         5         4
+auth-service       Deployment/auth-service       cpu: 4%/70%    2         5         2
+...
+```
+
+The "Infra health & scaling" Grafana dashboard shows the same story — the
+*HPA replicas: current vs desired* panel below caught a scale-up to 5 and the
+scale-down back to 2 (replica counts come from kube-state-metrics):
+
+![Infra dashboard during an HPA scale-up](images/grafana-infra-dashboard.png)
 
 ## ArgoCD (GitOps)
 
@@ -128,7 +168,9 @@ kube-state-metrics).
 
 ```sh
 kubectl create namespace argocd
-kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+# --server-side: the plain client-side apply fails on the applicationsets CRD
+# ("metadata.annotations: Too long")
+kubectl apply --server-side -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
 kubectl -n argocd wait --for=condition=ready pod -l app.kubernetes.io/name=argocd-server --timeout=180s
 
 # UI at https://localhost:8081 (self-signed cert), user: admin
@@ -155,6 +197,13 @@ kubectl apply -f argocd/
 kubectl -n argocd get application blackbox -w   # wait for Synced / Healthy
 ```
 
+When it settles you'll see `Synced` / `Healthy`, and the app tree shows every
+synced resource with live pod counts — note the api-gateway ReplicaSet at 5
+pods below: the HPA scaled it during a load test and ArgoCD doesn't fight it,
+because the kustomization strips `spec.replicas`:
+
+![ArgoCD application tree, Synced and Healthy against main](images/argocd-app-tree.png)
+
 Note: images still have to be built and `kind load`-ed by you (step 3 above) —
 ArgoCD syncs manifests, nothing builds or pushes images in this POC.
 
@@ -175,8 +224,19 @@ Grafana → Explore → **Tempo** datasource → Search. Filter by service
   the trace context embedded, realtime-service continues it in an
   `event.fanout` consumer span. One trace, end to end.
 - Spans carry `user.id` and `order.id` attributes — search with
-  `{ span.user.id = "1" }` or `{ span.order.id = "3" }` (TraceQL) to find a
-  specific user's or order's traces.
+  `{ span.user.id = 1 }` or `{ span.order.id = 3 }` (TraceQL) to find a
+  specific user's or order's traces. The values are integers — quoting them
+  (`= "1"`) matches nothing.
+
+A payment trace from a real run — 39 spans, rooted in the **frontend** span
+the browser exported, descending through the gateway into the services:
+
+![Trace waterfall starting in the browser](images/grafana-trace-waterfall.png)
+
+And the attribute search — `{ span.order.id = 7 }` returns both traces that
+touched order 7 (its creation and its payment):
+
+![TraceQL search by order id](images/grafana-traceql-search.png)
 
 ### Service graph & RED metrics
 
@@ -190,10 +250,15 @@ traffic and wait ~1 minute for the metrics to accumulate.
 Explore → **Loki**. Useful queries:
 
 ```logql
-{compose_service="order-service"}                 # compose label
-{app="order-service"}                             # k8s label
-{app=~".+-service"} | json | order_id=`3`         # all logs for order 3
+{service="order-service"}                        # same label on compose and k8s
+{service=~".+-service"} | json | order_id=`3`    # all logs for order 3
 ```
+
+(Promtail maps the compose service name / the pod's `app` label to a single
+`service` label on both targets; `container` and — on k8s — `namespace`/`pod`
+are also available.)
+
+![Loki logs with trace correlation fields](images/grafana-loki-logs.png)
 
 Each request logs one JSON line with `trace_id`/`span_id`/`user_id`/`order_id`.
 The `trace_id` field is a **derived-field link** — click it to jump straight
@@ -205,7 +270,10 @@ Prometheus UI: http://localhost:9090 (compose) / http://prometheus.localhost
 (kind). Scrapes: the collector (service runtime metrics + per-container
 CPU/mem on compose via `docker_stats`), node-exporter, redis-exporter, one
 postgres-exporter per DB, and on k8s additionally kubelet cAdvisor +
-kube-state-metrics (pod CPU/mem, replica/HPA state).
+kube-state-metrics (pod CPU/mem, replica/HPA state). All targets should show
+**UP** (12 on compose, 13 on k8s):
+
+![Prometheus targets, all up](images/prometheus-targets.png)
 
 ### Dashboards
 
@@ -214,7 +282,9 @@ Folder **Blackbox** in Grafana:
 - **Infra health & scaling** — per-service CPU/mem, DB/redis health, and (k8s)
   replica counts — the dashboard to watch during the HPA load test.
 - **Tracing (RED + service graph)** — request rate/errors/duration per service
-  plus the service graph.
+  plus the service graph:
+
+![Tracing dashboard with service graph and RED panels](images/grafana-tracing-dashboard.png)
 
 Grafana also has direct SQL datasources for all 4 Postgres DBs and Redis, so
 you can inspect rows (Explore → e.g. **auth_db**) without port-forwarding.
@@ -223,6 +293,7 @@ you can inspect rows (Explore → e.g. **auth_db**) without port-forwarding.
 
 | Symptom | Cause / fix |
 |---|---|
+| `terraform apply`: `node(s) already exist for a cluster with the name "blackbox"` | The kind cluster already exists — just `kubectl config use-context kind-blackbox` and continue, or `kind delete cluster --name blackbox` first for a clean slate. |
 | Pods `ErrImagePull` / `ImagePullBackOff` | Images not loaded into kind — redo step 3 (`kind load docker-image ... --name blackbox`). |
 | HPA `TARGETS` shows `<unknown>` | metrics-server missing or lacks `--kubelet-insecure-tls` on kind — redo step 2; give it ~1 min. |
 | `http://localhost` 404 / connection refused | Ingress controller not ready, or the cluster wasn't created with the port 80/443 mappings (use the Terraform config or `kind-config.yaml`). |
