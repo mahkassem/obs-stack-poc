@@ -26,6 +26,9 @@ order/payment status update live over websockets.
 Everything is TypeScript (Node 20 services, Vite + React frontend). `ponytail:`
 comments mark deliberate POC shortcuts.
 
+Further reading: [architecture](../docs/architecture.md) ·
+[API reference](../docs/api.md) · [development guide](../docs/development.md).
+
 ## Run it — Docker Compose (primary)
 
 ```sh
