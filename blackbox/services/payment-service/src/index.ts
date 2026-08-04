@@ -1,6 +1,7 @@
 import express, { type Request, type Response } from "express";
 import Redis from "ioredis";
 import { authedUser, requireAuth } from "../../_shared/auth";
+import { observability, tagOrder } from "../../_shared/otel";
 import { initDb, pool } from "./db";
 
 const PORT = Number(process.env.PORT || 4004);
@@ -10,6 +11,7 @@ const redis = new Redis(process.env.REDIS_URL || "redis://localhost:6379");
 
 const app = express();
 app.use(express.json());
+app.use(observability);
 
 const wrap =
   (fn: (req: Request, res: Response) => Promise<unknown>) =>
@@ -35,6 +37,7 @@ app.post(
     const user = authedUser(req);
     const { orderId } = (req.body ?? {}) as { orderId?: number };
     if (!orderId) return res.status(400).json({ error: "orderId required" });
+    tagOrder(res, orderId);
 
     // Flip the order to paid via order-service's internal endpoint.
     const orderRes = await fetch(`${ORDER_URL}/orders/${orderId}/status`, {

@@ -1,5 +1,6 @@
 import express from "express";
 import { createProxyMiddleware } from "http-proxy-middleware";
+import { observability } from "../../_shared/otel";
 
 const PORT = Number(process.env.PORT || 4000);
 
@@ -28,6 +29,7 @@ const routes: Array<{ context: string; target: string; rewrite: Record<string, s
 
 const app = express();
 // No body parsing here — the gateway streams requests through untouched.
+app.use(observability);
 
 app.get("/healthz", (_req, res) => res.json({ ok: true, service: "gateway" }));
 

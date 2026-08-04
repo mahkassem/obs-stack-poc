@@ -17,10 +17,49 @@ resources:
   - frontend.yaml
   - ingress.yaml
   - hpa.yaml
+  - observability/otel-collector.yaml
+  - observability/tempo.yaml
+  - observability/loki.yaml
+  - observability/promtail.yaml
+  - observability/prometheus.yaml
+  - observability/kube-state-metrics.yaml
+  - observability/exporters.yaml
+  - observability/grafana.yaml
 
-# All deployments: cpu request (required for the HPAs) and drop the fixed
-# replica count so the HPA owns scaling without ArgoCD selfHeal fighting it.
+# Config files for the observability pods. tempo/loki/datasources/tracing.json
+# are copies of ../observability/* (kustomize can't reference outside its root
+# — ponytail: two copies beat a custom build step; keep them in sync).
+configMapGenerator:
+  - name: otel-collector-config
+    namespace: blackbox
+    files: [observability/otel-collector-config.yaml]
+  - name: tempo-config
+    namespace: blackbox
+    files: [observability/tempo-config.yaml]
+  - name: loki-config
+    namespace: blackbox
+    files: [observability/loki-config.yaml]
+  - name: promtail-config
+    namespace: blackbox
+    files: [observability/promtail-config.yaml]
+  - name: prometheus-config
+    namespace: blackbox
+    files: [observability/prometheus-config.yaml]
+  - name: grafana-datasources
+    namespace: blackbox
+    files: [observability/grafana-datasources.yaml]
+  - name: grafana-dashboard-provider
+    namespace: blackbox
+    files: [observability/grafana-dashboard-provider.yaml]
+  - name: grafana-dashboards
+    namespace: blackbox
+    files:
+      - observability/dashboards/infra-health.json
+      - observability/dashboards/tracing.json
+
 patches:
+  # All deployments: cpu request (required for the HPAs) and drop the fixed
+  # replica count so the HPA owns scaling without ArgoCD selfHeal fighting it.
   - target:
       kind: Deployment
     patch: |-
@@ -32,3 +71,39 @@ patches:
           requests:
             cpu: 100m
             memory: 128Mi
+
+  # Zero-code OpenTelemetry for the node services: SDK loaded via NODE_OPTIONS,
+  # configured by env, OTLP to the collector. Service name = the `app` label.
+  - target:
+      kind: Deployment
+      name: auth-service|product-service|order-service|payment-service|realtime-service|api-gateway
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: NODE_OPTIONS, value: --require @opentelemetry/auto-instrumentations-node/register }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: OTEL_SERVICE_NAME
+          valueFrom: { fieldRef: { fieldPath: "metadata.labels['app']" } }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: http://otel-collector:4318 }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: OTEL_EXPORTER_OTLP_PROTOCOL, value: http/protobuf }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: OTEL_TRACES_EXPORTER, value: otlp }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: OTEL_METRICS_EXPORTER, value: otlp }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: OTEL_LOGS_EXPORTER, value: none }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: OTEL_METRIC_EXPORT_INTERVAL, value: "15000" }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: OTEL_NODE_RESOURCE_DETECTORS, value: "env,host,os,process,serviceinstance" }

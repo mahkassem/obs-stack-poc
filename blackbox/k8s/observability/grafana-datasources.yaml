@@ -1,0 +1,106 @@
+# All datasources provisioned with fixed uids so dashboards can reference them.
+# $POSTGRES_PASSWORD is interpolated by Grafana from the container environment.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      httpMethod: POST
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: tempo
+
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      derivedFields:
+        # Access logs are JSON with "trace_id":"..." — link them to Tempo.
+        - name: trace_id
+          matcherRegex: '"trace_id":"(\w+)"'
+          datasourceUid: tempo
+          url: '$${__value.raw}'
+
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    jsonData:
+      serviceMap:
+        datasourceUid: prometheus
+      nodeGraph:
+        enabled: true
+      lokiSearch:
+        datasourceUid: loki
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        filterByTraceID: true
+        tags:
+          - key: service.name
+            value: service
+      tracesToMetrics:
+        datasourceUid: prometheus
+
+  - name: Redis
+    uid: redis
+    type: redis-datasource
+    access: proxy
+    url: redis://redis:6379
+
+  - name: Auth DB
+    uid: auth-db
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: auth-db:5432
+    user: auth
+    secureJsonData:
+      password: $POSTGRES_PASSWORD
+    jsonData:
+      database: auth_db
+      sslmode: disable
+
+  - name: Product DB
+    uid: product-db
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: product-db:5432
+    user: product
+    secureJsonData:
+      password: $POSTGRES_PASSWORD
+    jsonData:
+      database: product_db
+      sslmode: disable
+
+  - name: Order DB
+    uid: order-db
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: order-db:5432
+    user: order_user
+    secureJsonData:
+      password: $POSTGRES_PASSWORD
+    jsonData:
+      database: order_db
+      sslmode: disable
+
+  - name: Payment DB
+    uid: payment-db
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: payment-db:5432
+    user: payment
+    secureJsonData:
+      password: $POSTGRES_PASSWORD
+    jsonData:
+      database: payment_db
+      sslmode: disable

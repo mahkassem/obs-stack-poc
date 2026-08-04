@@ -1,0 +1,50 @@
+# Prometheus is started with --web.enable-remote-write-receiver (for Tempo's
+# metrics-generator) and --enable-feature=exemplar-storage (trace exemplars).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # OTel metrics from every node service, re-exported by the collector.
+  - job_name: services
+    static_configs:
+      - targets: ["otel-collector:8889"]
+
+  - job_name: otel-collector
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["auth-db-exporter:9187"]
+        labels: { db: auth_db }
+      - targets: ["product-db-exporter:9187"]
+        labels: { db: product_db }
+      - targets: ["order-db-exporter:9187"]
+        labels: { db: order_db }
+      - targets: ["payment-db-exporter:9187"]
+        labels: { db: payment_db }
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]
+
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]

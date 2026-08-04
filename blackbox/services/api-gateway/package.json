@@ -8,6 +8,8 @@
     "start": "node dist/api-gateway/src/index.js"
   },
   "dependencies": {
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/auto-instrumentations-node": "^0.52.1",
     "express": "^4.19.2",
     "http-proxy-middleware": "^2.0.6"
   },

@@ -8,6 +8,8 @@
     "start": "node dist/realtime-service/src/index.js"
   },
   "dependencies": {
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/auto-instrumentations-node": "^0.52.1",
     "ioredis": "^5.4.1",
     "socket.io": "^4.7.5"
   },

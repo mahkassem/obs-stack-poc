@@ -1,9 +1,26 @@
 # Blackbox e-commerce POC — everything local.
 # cp .env.example .env && docker compose up --build
 # Frontend: http://localhost:8080 (nginx proxies /api -> gateway, /socket.io -> realtime)
+# Grafana: http://localhost:3000 (anonymous admin) — Prometheus: http://localhost:9090
 
 x-db-common: &db-common
   image: postgres:16-alpine
+  restart: unless-stopped
+
+# Zero-code OpenTelemetry: the SDK is loaded via NODE_OPTIONS and configured
+# entirely by env — traces + metrics flow to the collector over OTLP/http.
+x-otel-env: &otel-env
+  NODE_OPTIONS: --require @opentelemetry/auto-instrumentations-node/register
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  OTEL_TRACES_EXPORTER: otlp
+  OTEL_METRICS_EXPORTER: otlp
+  OTEL_LOGS_EXPORTER: none
+  OTEL_METRIC_EXPORT_INTERVAL: "15000"
+  OTEL_NODE_RESOURCE_DETECTORS: env,host,os,process,serviceinstance
+
+x-pg-exporter: &pg-exporter
+  image: quay.io/prometheuscommunity/postgres-exporter:v0.16.0
   restart: unless-stopped
 
 services:
@@ -78,6 +95,8 @@ services:
     build: { context: ., dockerfile: services/auth-service/Dockerfile }
     restart: unless-stopped
     environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: auth-service
       PORT: 4001
       DATABASE_URL: postgres://auth:${POSTGRES_PASSWORD:-devpass}@auth-db:5432/auth_db
       JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
@@ -88,6 +107,8 @@ services:
     build: { context: ., dockerfile: services/product-service/Dockerfile }
     restart: unless-stopped
     environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: product-service
       PORT: 4002
       DATABASE_URL: postgres://product:${POSTGRES_PASSWORD:-devpass}@product-db:5432/product_db
     depends_on:
@@ -97,6 +118,8 @@ services:
     build: { context: ., dockerfile: services/order-service/Dockerfile }
     restart: unless-stopped
     environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: order-service
       PORT: 4003
       DATABASE_URL: postgres://order_user:${POSTGRES_PASSWORD:-devpass}@order-db:5432/order_db
       JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
@@ -111,6 +134,8 @@ services:
     build: { context: ., dockerfile: services/payment-service/Dockerfile }
     restart: unless-stopped
     environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: payment-service
       PORT: 4004
       DATABASE_URL: postgres://payment:${POSTGRES_PASSWORD:-devpass}@payment-db:5432/payment_db
       JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
@@ -125,6 +150,8 @@ services:
     build: { context: ., dockerfile: services/realtime-service/Dockerfile }
     restart: unless-stopped
     environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: realtime-service
       PORT: 4005
       JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
       REDIS_URL: redis://redis:6379
@@ -135,6 +162,8 @@ services:
     build: { context: ., dockerfile: services/api-gateway/Dockerfile }
     restart: unless-stopped
     environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: api-gateway
       PORT: 4000
       AUTH_URL: http://auth-service:4001
       PRODUCT_URL: http://product-service:4002
@@ -155,8 +184,129 @@ services:
       - api-gateway
       - realtime-service
 
+  # ---- observability: OTel collector -> Tempo/Prometheus, Promtail -> Loki, Grafana on top ----
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro # docker_stats receiver
+    depends_on:
+      - tempo
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    restart: unless-stopped
+    user: root # ponytail: POC-grade volume permissions
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./observability/tempo.yaml:/etc/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    depends_on:
+      - prometheus
+
+  loki:
+    image: grafana/loki:3.2.1
+    restart: unless-stopped
+    user: root # ponytail: POC-grade volume permissions
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    volumes:
+      - ./observability/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki-data:/loki
+
+  promtail:
+    image: grafana/promtail:3.2.1
+    restart: unless-stopped
+    command: ["-config.file=/etc/promtail/config.yml"]
+    volumes:
+      - ./observability/promtail.yaml:/etc/promtail/config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-remote-write-receiver # Tempo metrics-generator writes here
+      - --enable-feature=exemplar-storage
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true" # ponytail: no login for a local POC
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_INSTALL_PLUGINS: redis-datasource
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpass} # interpolated in datasources.yaml
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+
+  # ---- infra exporters ----
+  # (container CPU/mem comes from the collector's docker_stats receiver —
+  #  cAdvisor can't resolve container metadata on Docker Desktop)
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    restart: unless-stopped
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    depends_on:
+      redis: { condition: service_healthy }
+
+  auth-db-exporter:
+    <<: *pg-exporter
+    environment:
+      DATA_SOURCE_NAME: postgres://auth:${POSTGRES_PASSWORD:-devpass}@auth-db:5432/auth_db?sslmode=disable
+    depends_on:
+      auth-db: { condition: service_healthy }
+
+  product-db-exporter:
+    <<: *pg-exporter
+    environment:
+      DATA_SOURCE_NAME: postgres://product:${POSTGRES_PASSWORD:-devpass}@product-db:5432/product_db?sslmode=disable
+    depends_on:
+      product-db: { condition: service_healthy }
+
+  order-db-exporter:
+    <<: *pg-exporter
+    environment:
+      DATA_SOURCE_NAME: postgres://order_user:${POSTGRES_PASSWORD:-devpass}@order-db:5432/order_db?sslmode=disable
+    depends_on:
+      order-db: { condition: service_healthy }
+
+  payment-db-exporter:
+    <<: *pg-exporter
+    environment:
+      DATA_SOURCE_NAME: postgres://payment:${POSTGRES_PASSWORD:-devpass}@payment-db:5432/payment_db?sslmode=disable
+    depends_on:
+      payment-db: { condition: service_healthy }
+
 volumes:
   auth-db-data:
   product-db-data:
   order-db-data:
   payment-db-data:
+  tempo-data:
+  loki-data:
+  prometheus-data:
+  grafana-data:
