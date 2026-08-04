@@ -27,7 +27,8 @@ Everything is TypeScript (Node 20 services, Vite + React frontend). `ponytail:`
 comments mark deliberate POC shortcuts.
 
 Further reading: [architecture](../docs/architecture.md) ·
-[API reference](../docs/api.md) · [development guide](../docs/development.md).
+[API reference](../docs/api.md) · [development guide](../docs/development.md) ·
+[running k8s/ArgoCD/observability](../docs/running.md).
 
 ## Run it — Docker Compose (primary)
 

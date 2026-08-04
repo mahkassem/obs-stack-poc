@@ -12,6 +12,7 @@ Documentation:
 - [`docs/architecture.md`](docs/architecture.md) — services, data flow, events, observability wiring, deploy targets
 - [`docs/api.md`](docs/api.md) — endpoint reference + websocket protocol
 - [`docs/development.md`](docs/development.md) — dev loop, conventions, adding a service
+- [`docs/running.md`](docs/running.md) — k8s/kind walkthrough, ArgoCD, HPA, using Grafana/Tempo/Loki/Prometheus, troubleshooting
 - [`INITIAL-PLAN.md`](INITIAL-PLAN.md) — the original design doc (historical)
 
 Quick start:

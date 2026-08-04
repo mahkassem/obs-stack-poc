@@ -1,0 +1,234 @@
+# Running the stack: Kubernetes, ArgoCD, and the observability tour
+
+Developer walkthrough for everything beyond `docker compose up`: running on
+Kubernetes (kind), GitOps with ArgoCD, autoscaling, and actually *using*
+Grafana/Tempo/Loki/Prometheus once they're up. Quick-start commands also live
+in the [blackbox README](../blackbox/README.md); this doc adds verification
+steps, usage, and troubleshooting.
+
+All commands run from `blackbox/` unless noted.
+
+## Which target?
+
+| Target | Use when | App | Grafana | Prometheus |
+|---|---|---|---|---|
+| Docker Compose | day-to-day dev | http://localhost:8080 | http://localhost:3000 | http://localhost:9090 |
+| kind (k8s) | testing manifests, HPA, ArgoCD | http://localhost | http://grafana.localhost | http://prometheus.localhost |
+
+Grafana runs with anonymous admin (no login) on both targets.
+
+## Kubernetes on kind
+
+### 1. Create the cluster
+
+```sh
+cd terraform/kind
+terraform init && terraform apply
+kubectl config use-context kind-blackbox
+```
+
+(Equivalent without Terraform: `kind create cluster --name blackbox --config kind-config.yaml`.)
+The cluster maps host ports 80/443 into the node so the ingress is reachable
+at plain `http://localhost`.
+
+### 2. Ingress controller + metrics-server
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
+kubectl wait -n ingress-nginx --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=120s
+```
+
+The HPAs need metrics-server, which needs `--kubelet-insecure-tls` on kind
+(self-signed kubelet certs):
+
+```sh
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+kubectl -n kube-system patch deployment metrics-server --type json \
+  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+```
+
+### 3. Build and load the images
+
+kind can't pull from your local Docker daemon — images must be loaded into the
+node explicitly:
+
+```sh
+cd ../..   # back to blackbox/
+docker compose build
+for svc in api-gateway auth-service product-service order-service payment-service realtime-service frontend; do
+  docker tag blackbox-$svc blackbox/$svc:latest
+  kind load docker-image blackbox/$svc:latest --name blackbox
+done
+```
+
+### 4. Deploy and verify
+
+```sh
+kubectl apply -k k8s/
+kubectl -n blackbox get pods -w
+```
+
+Expect: 4 Postgres StatefulSet pods, redis, the 6 services + frontend (2
+replicas each — HPA minimum), and the observability pods (otel-collector,
+tempo, loki, promtail, prometheus, grafana, kube-state-metrics, exporters).
+
+Sanity checks:
+
+```sh
+curl -s http://localhost/api/products | head -c 200   # via ingress → gateway → product-service
+kubectl -n blackbox get hpa                            # TARGETS should show a % , not <unknown>
+```
+
+Then open http://localhost and click through register → order → pay.
+
+### Redeploying after a code change
+
+```sh
+docker compose build <svc>
+docker tag blackbox-<svc> blackbox/<svc>:latest
+kind load docker-image blackbox/<svc>:latest --name blackbox
+kubectl -n blackbox rollout restart deployment <svc>
+```
+
+(Images are tagged `:latest`, so a restart re-reads the loaded image — there's
+no registry or image digest pinning in this POC.)
+
+### Teardown
+
+```sh
+cd terraform/kind && terraform destroy    # or: kind delete cluster --name blackbox
+```
+
+## Autoscaling (HPA)
+
+[k8s/hpa.yaml](../blackbox/k8s/hpa.yaml): one HPA per stateless service +
+frontend, min 2 / max 5 replicas, target 70% average CPU (of the 100m request
+injected by the kustomization patch — so ~70m per pod triggers scaling).
+
+Watch it react:
+
+```sh
+kubectl -n blackbox get hpa -w
+```
+
+Generate load in another shell (any traffic through the gateway works):
+
+```sh
+while true; do curl -s -o /dev/null http://localhost/api/products; done
+```
+
+Within a minute or two the loaded services scale toward 5 replicas; a few
+minutes after you stop, they scale back down to 2. The "Infra health &
+scaling" Grafana dashboard shows the same story (replica counts come from
+kube-state-metrics).
+
+## ArgoCD (GitOps)
+
+### Install and log in
+
+```sh
+kubectl create namespace argocd
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl -n argocd wait --for=condition=ready pod -l app.kubernetes.io/name=argocd-server --timeout=180s
+
+# UI at https://localhost:8081 (self-signed cert), user: admin
+kubectl -n argocd port-forward svc/argocd-server 8081:443 &
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
+```
+
+### Point it at the repo and apply
+
+[argocd/application.yaml](../blackbox/argocd/application.yaml) syncs
+`blackbox/k8s/` into the `blackbox` namespace with `prune` + `selfHeal` on —
+after this, ArgoCD owns the namespace and reverts manual `kubectl` edits.
+
+Two fields to check before applying:
+
+- `repoURL` — must be a remote ArgoCD can reach (the in-cluster ArgoCD cannot
+  see your local working copy; it pulls from GitHub).
+- `targetRevision` — **currently pinned to the merged feature branch
+  `claude/argocd-k8s-autoscaling-3ecd14`**; change it to `main` or your branch,
+  or the app deploys stale manifests.
+
+```sh
+kubectl apply -f argocd/
+kubectl -n argocd get application blackbox -w   # wait for Synced / Healthy
+```
+
+Note: images still have to be built and `kind load`-ed by you (step 3 above) —
+ArgoCD syncs manifests, nothing builds or pushes images in this POC.
+
+## Using the observability stack
+
+Everything is provisioned — no Grafana setup, no datasource wiring. Generate
+some traffic first (click through a purchase at the app URL, or run the smoke
+tests) or every screen will be empty.
+
+### Traces (Tempo)
+
+Grafana → Explore → **Tempo** datasource → Search. Filter by service
+(`frontend`, `api-gateway`, `order-service`, …).
+
+- Traces **start in the browser** — the frontend exports fetch spans, so a
+  single trace covers browser → nginx → gateway → service → DB.
+- A purchase trace crosses the Redis pub/sub hop: order/payment publish with
+  the trace context embedded, realtime-service continues it in an
+  `event.fanout` consumer span. One trace, end to end.
+- Spans carry `user.id` and `order.id` attributes — search with
+  `{ span.user.id = "1" }` or `{ span.order.id = "3" }` (TraceQL) to find a
+  specific user's or order's traces.
+
+### Service graph & RED metrics
+
+Explore → Tempo → **Service Graph** tab, or the *Tracing (RED + service
+graph)* dashboard (folder **Blackbox**). Built from span metrics that Tempo's
+metrics-generator remote-writes into Prometheus — if the graph is empty, send
+traffic and wait ~1 minute for the metrics to accumulate.
+
+### Logs (Loki)
+
+Explore → **Loki**. Useful queries:
+
+```logql
+{compose_service="order-service"}                 # compose label
+{app="order-service"}                             # k8s label
+{app=~".+-service"} | json | order_id=`3`         # all logs for order 3
+```
+
+Each request logs one JSON line with `trace_id`/`span_id`/`user_id`/`order_id`.
+The `trace_id` field is a **derived-field link** — click it to jump straight
+to the trace in Tempo. `/healthz` probes are not logged, by design.
+
+### Metrics (Prometheus)
+
+Prometheus UI: http://localhost:9090 (compose) / http://prometheus.localhost
+(kind). Scrapes: the collector (service runtime metrics + per-container
+CPU/mem on compose via `docker_stats`), node-exporter, redis-exporter, one
+postgres-exporter per DB, and on k8s additionally kubelet cAdvisor +
+kube-state-metrics (pod CPU/mem, replica/HPA state).
+
+### Dashboards
+
+Folder **Blackbox** in Grafana:
+
+- **Infra health & scaling** — per-service CPU/mem, DB/redis health, and (k8s)
+  replica counts — the dashboard to watch during the HPA load test.
+- **Tracing (RED + service graph)** — request rate/errors/duration per service
+  plus the service graph.
+
+Grafana also has direct SQL datasources for all 4 Postgres DBs and Redis, so
+you can inspect rows (Explore → e.g. **auth_db**) without port-forwarding.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Pods `ErrImagePull` / `ImagePullBackOff` | Images not loaded into kind — redo step 3 (`kind load docker-image ... --name blackbox`). |
+| HPA `TARGETS` shows `<unknown>` | metrics-server missing or lacks `--kubelet-insecure-tls` on kind — redo step 2; give it ~1 min. |
+| `http://localhost` 404 / connection refused | Ingress controller not ready, or the cluster wasn't created with the port 80/443 mappings (use the Terraform config or `kind-config.yaml`). |
+| `grafana.localhost` doesn't resolve | Most OSes/browsers resolve `*.localhost` to 127.0.0.1; if yours doesn't, add `127.0.0.1 grafana.localhost prometheus.localhost` to `/etc/hosts`. |
+| Changed a collector/Tempo/Loki/Grafana config but k8s ignores it | You edited `blackbox/observability/*` — k8s uses the **copies** under `blackbox/k8s/observability/`; edit both, re-`kubectl apply -k k8s/` (configMapGenerator hashes force a rollout). |
+| ArgoCD deploys old manifests | `targetRevision` still pins the merged feature branch — point it at `main` and push your changes to the remote; ArgoCD pulls from GitHub, not your working copy. |
+| Manual `kubectl` change keeps reverting | ArgoCD `selfHeal` — that's GitOps working as intended. Change it in git, or delete the Application. |
+| Grafana panels empty | No traffic yet — click through a purchase or run the smoke tests; Tempo-derived metrics lag ~1 min. |
+| Tempo/Loki history gone after pod restart | Expected — obs storage is `emptyDir` on k8s (POC shortcut). |

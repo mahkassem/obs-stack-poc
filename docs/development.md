@@ -1,8 +1,9 @@
 # Development guide
 
-For running the full stack (compose, kind, ArgoCD) see the
-[blackbox README](../blackbox/README.md). This covers the day-to-day dev loop
-and the conventions you need before changing code.
+For running the full stack see the [blackbox README](../blackbox/README.md)
+(compose quick start) and [running.md](running.md) (k8s, ArgoCD, observability
+usage). This covers the day-to-day dev loop and the conventions you need
+before changing code.
 
 ## Prerequisites
 
