@@ -49,7 +49,7 @@ cd services/auth-service    && npx tsx test.mts   # register/login/me
 cd services/payment-service && npx tsx test.mts   # payment -> order status flip
 ```
 
-## Observability (Grafana + OTel + Tempo + Loki + Prometheus)
+## Observability (Grafana + OTel + Tempo + Loki + Prometheus + Pyroscope)
 
 `docker compose up` also starts the full observability stack — open
 **http://localhost:3000** (Grafana, anonymous admin, no login).
@@ -69,16 +69,21 @@ cd services/payment-service && npx tsx test.mts   # payment -> order status flip
   CPU/mem via its `docker_stats` receiver — the signals scaling reacts to),
   node-exporter (host), one postgres-exporter per DB, and redis-exporter.
   http://localhost:9090
-- **Grafana datasources** — Prometheus, Loki, Tempo, the 4 Postgres DBs, and
-  Redis are all provisioned (`observability/grafana/provisioning/`).
-- **Dashboards** — folder *Blackbox*: “Infra health & scaling” and
-  “Tracing (RED + service graph)”.
+- **Profiles** — every Node service pushes wall/CPU profiles to **Pyroscope**
+  (`_shared/profiling.ts`, http://localhost:4040). The Tempo datasource links
+  traces → profiles: any span offers *Profiles for this span*.
+- **Grafana datasources** — Prometheus, Loki, Tempo, Pyroscope, the 4 Postgres
+  DBs, and Redis are all provisioned (`observability/grafana/provisioning/`).
+- **Dashboards** — folder *Blackbox*: “Infra health & scaling”,
+  “Tracing (RED + service graph)”, “Outbox health (pg-boss)”, and
+  “Order traceability” — search an order/user/trace id and drill from the
+  lifecycle events to the trace waterfall, logs, DB rows, and flame graphs.
 
 The same stack runs on Kubernetes (`k8s/observability/`, applied by
 `kubectl apply -k k8s/`): plain manifests for the collector, Tempo, Loki,
 Promtail (DaemonSet), Prometheus (also scrapes kubelet cAdvisor for pod
-CPU/mem), kube-state-metrics (HPA/replica state), the DB/redis exporters and
-Grafana. The node services get their OTel env from one kustomize patch
+CPU/mem), Pyroscope, kube-state-metrics (HPA/replica state), the DB/redis
+exporters and Grafana. The node services get their OTel env from one kustomize patch
 (`OTEL_SERVICE_NAME` = the pod's `app` label). Grafana: **http://grafana.localhost**,
 Prometheus: **http://prometheus.localhost** via the ingress.
 `ponytail:` obs storage is emptyDir (nothing survives pod restarts) and the

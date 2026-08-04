@@ -135,9 +135,10 @@ automatically at boot).
 
 ## Observability
 
-The most deliberate part of the stack. Three signals, all correlated by
-`trace_id`. ([running.md](running.md#using-the-observability-stack) shows all
-of this in action with screenshots from a real run.)
+The most deliberate part of the stack. Four signals — traces, logs, metrics,
+profiles — all correlated by `trace_id` and `service.name`.
+([running.md](running.md#using-the-observability-stack) shows all of this in
+action with screenshots from a real run.)
 
 ### Tracing
 
@@ -190,10 +191,36 @@ click-through to Tempo.
   metrics API (`_shared/otel.ts`): `outbox_jobs_total{queue,result}` and
   `outbox_queue_depth{queue,state}` (fed from pg-boss's `monitor-states`).
   DLQ size is just `outbox_queue_depth{queue=~".+-dlq", state="created"}`.
-- Grafana provisions all datasources (Prometheus, Loki, Tempo, Redis, the 4
-  Postgres DBs) and three dashboards from
+- Grafana provisions all datasources (Prometheus, Loki, Tempo, Pyroscope,
+  Redis, the 4 Postgres DBs) and four dashboards from
   [observability/grafana/provisioning/](../blackbox/observability/grafana/provisioning/),
-  including [outbox-health.json](../blackbox/observability/grafana/dashboards/outbox-health.json).
+  including
+  [order-traceability.json](../blackbox/observability/grafana/dashboards/order-traceability.json)
+  — the "one order, every signal" drill-down board.
+
+### Profiles (continuous profiling)
+
+- [Pyroscope](https://grafana.com/oss/pyroscope/) runs as one more container;
+  every node service pushes wall + CPU profiles to it via
+  [\_shared/profiling.ts](../blackbox/services/_shared/profiling.ts)
+  (`@pyroscope/nodejs`, imported first thing in each `index.ts`, no-op unless
+  `PYROSCOPE_SERVER_ADDRESS` is set).
+- The profile's `service_name` label is `OTEL_SERVICE_NAME` — the same value as
+  the span's `service.name` resource attribute. That equality powers
+  **traces → profiles**: the Grafana Tempo datasource's `tracesToProfiles`
+  config joins the two.
+- **Span profiles**: Grafana's *Profiles for this span* button additionally
+  needs a `pyroscope.profile.id` attribute on the span and a matching `span_id`
+  label on the profile samples. Grafana ships SDK integrations for Go, Java,
+  Python and Ruby — but not Node — so `profiling.ts` includes a ~20-line span
+  processor mirroring
+  [otel-profiling-go](https://github.com/grafana/otel-profiling-go): every
+  *local root* span gets the attribute, and samples collected while it runs get
+  the `span_id` label. It attaches to the zero-code-installed tracer provider
+  at import time (`trace.getTracerProvider().getDelegate().addSpanProcessor`),
+  so the `auto-instrumentations-node/register` setup stays untouched. Labels
+  are process-global, so overlapping requests can cross-attribute samples — a
+  documented POC shortcut.
 
 ## Deploy targets
 

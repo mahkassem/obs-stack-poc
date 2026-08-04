@@ -1,0 +1,458 @@
+{
+  "uid": "blackbox-order-traceability",
+  "title": "Blackbox / Order traceability (id \u2192 trace \u2192 logs \u2192 DB \u2192 profiles)",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "editable": true,
+  "templating": {
+    "list": [
+      {
+        "name": "order_id",
+        "label": "order id",
+        "type": "textbox",
+        "query": "1",
+        "current": {
+          "text": "1",
+          "value": "1"
+        },
+        "options": []
+      },
+      {
+        "name": "user_id",
+        "label": "user id",
+        "type": "textbox",
+        "query": "1",
+        "current": {
+          "text": "1",
+          "value": "1"
+        },
+        "options": []
+      },
+      {
+        "name": "trace_id",
+        "label": "trace id",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "options": []
+      },
+      {
+        "name": "profile_service",
+        "label": "flame graph service",
+        "type": "custom",
+        "query": "order-service,payment-service,auth-service,product-service,realtime-service,api-gateway",
+        "current": {
+          "text": "order-service",
+          "value": "order-service"
+        },
+        "options": [
+          {
+            "text": "order-service",
+            "value": "order-service",
+            "selected": true
+          },
+          {
+            "text": "payment-service",
+            "value": "payment-service",
+            "selected": false
+          },
+          {
+            "text": "auth-service",
+            "value": "auth-service",
+            "selected": false
+          },
+          {
+            "text": "product-service",
+            "value": "product-service",
+            "selected": false
+          },
+          {
+            "text": "realtime-service",
+            "value": "realtime-service",
+            "selected": false
+          },
+          {
+            "text": "api-gateway",
+            "value": "api-gateway",
+            "selected": false
+          }
+        ]
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "text",
+      "title": "",
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "### One order, every signal\n**1.** Set **order id** / **user id** above (or just watch recent events land in the table). **2.** Click a `trace_id` cell \u2192 *Load into this dashboard* fills every panel below with that purchase. **3.** In the waterfall, open any span \u2192 **Logs for this span** (Loki) and **Profiles for this span** (Pyroscope). **4.** Latency dots are exemplars \u2014 each one links to its trace. Lifecycle: `POST /orders` (created) \u2192 `POST /payments` (payment pending) \u2192 outbox job `PATCH /orders/:id/status` (paid) \u2192 `payment.succeeded` (finalized, pushed over websockets)."
+      },
+      "id": 1
+    },
+    {
+      "type": "table",
+      "title": "Order lifecycle events \u2014 order $order_id or user $user_id (click a trace_id)",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service=~\"order-service|payment-service\"} | json | msg=`http_request` | order_id=~`$order_id` or user_id=~`$user_id`"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "trace_id": true
+            }
+          }
+        },
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "Line",
+            "format": "json"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Line": true,
+              "labels": true,
+              "labelTypes": true,
+              "tsNs": true,
+              "id": true,
+              "msg": true,
+              "span_id": true
+            },
+            "indexByName": {
+              "Time": 0,
+              "method": 1,
+              "path": 2,
+              "status": 3,
+              "duration_ms": 4,
+              "order_id": 5,
+              "user_id": 6,
+              "trace_id": 7
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "trace_id"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Load into this dashboard",
+                    "url": "/d/blackbox-order-traceability?${__url_time_range}&var-trace_id=${__data.fields.trace_id}&var-order_id=${__data.fields.order_id}&var-user_id=${__data.fields.user_id}"
+                  },
+                  {
+                    "title": "Open trace in Explore",
+                    "url": "/explore?schemaVersion=1&panes=%7B%22tr%22%3A%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22query%22%3A%22${__data.fields.trace_id}%22%2C%22queryType%22%3A%22traceql%22%7D%5D%7D%7D"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "sortBy": [
+          {
+            "displayName": "Time",
+            "desc": true
+          }
+        ]
+      },
+      "id": 2
+    },
+    {
+      "type": "table",
+      "title": "Traces touching order $order_id (TraceQL: span.order.id)",
+      "gridPos": {
+        "h": 8,
+        "w": 10,
+        "x": 0,
+        "y": 13
+      },
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{ span.order.id = $order_id }",
+          "limit": 20,
+          "tableType": "traces"
+        }
+      ],
+      "id": 3
+    },
+    {
+      "type": "logs",
+      "title": "Every log line for trace $trace_id (all services)",
+      "gridPos": {
+        "h": 8,
+        "w": 14,
+        "x": 10,
+        "y": 13
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "enableLogDetails": true,
+        "sortOrder": "Ascending"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service=~\"api-gateway|.*-service\"} | json | trace_id=`$trace_id`"
+        }
+      ],
+      "id": 4
+    },
+    {
+      "type": "traces",
+      "title": "Trace waterfall \u2014 $trace_id (spans link to logs & profiles)",
+      "gridPos": {
+        "h": 14,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "$trace_id",
+          "limit": 20
+        }
+      ],
+      "id": 5
+    },
+    {
+      "type": "table",
+      "title": "Order $order_id (order_db)",
+      "gridPos": {
+        "h": 7,
+        "w": 9,
+        "x": 0,
+        "y": 35
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "order-db"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT id, user_id, product_id, qty, amount_cents, status, created_at FROM orders WHERE id = NULLIF('$order_id','')::int"
+        }
+      ],
+      "id": 6
+    },
+    {
+      "type": "table",
+      "title": "Payments for order $order_id (payment_db)",
+      "gridPos": {
+        "h": 7,
+        "w": 9,
+        "x": 9,
+        "y": 35
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "payment-db"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT id, order_id, user_id, amount_cents, status, created_at FROM payments WHERE order_id = NULLIF('$order_id','')::int"
+        }
+      ],
+      "id": 7
+    },
+    {
+      "type": "timeseries",
+      "title": "Redis event bus \u2014 publish/s",
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 18,
+        "y": 35
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(redis_commands_total{cmd=\"publish\"}[2m])",
+          "legendFormat": "order/payment \u2192 events channel"
+        }
+      ],
+      "id": 8
+    },
+    {
+      "type": "nodeGraph",
+      "title": "Service graph (Tempo metrics-generator)",
+      "gridPos": {
+        "h": 10,
+        "w": 10,
+        "x": 0,
+        "y": 42
+      },
+      "datasource": {
+        "type": "tempo",
+        "uid": "tempo"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "serviceMap"
+        }
+      ],
+      "id": 9
+    },
+    {
+      "type": "timeseries",
+      "title": "p95 latency by service (dots = exemplar traces, click one)",
+      "gridPos": {
+        "h": 10,
+        "w": 7,
+        "x": 10,
+        "y": 42
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (service, le) (rate(traces_spanmetrics_latency_bucket[2m])))",
+          "legendFormat": "{{service}}",
+          "exemplar": true
+        }
+      ],
+      "id": 10
+    },
+    {
+      "type": "timeseries",
+      "title": "Request & error rate by service",
+      "gridPos": {
+        "h": 10,
+        "w": 7,
+        "x": 17,
+        "y": 42
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service) (rate(traces_spanmetrics_calls_total[2m]))",
+          "legendFormat": "{{service}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (service) (rate(traces_spanmetrics_calls_total{status_code=\"STATUS_CODE_ERROR\"}[2m]))",
+          "legendFormat": "{{service}} errors"
+        }
+      ],
+      "id": 11
+    },
+    {
+      "type": "flamegraph",
+      "title": "CPU flame graph \u2014 $profile_service (Pyroscope)",
+      "gridPos": {
+        "h": 12,
+        "w": 24,
+        "x": 0,
+        "y": 52
+      },
+      "datasource": {
+        "type": "grafana-pyroscope-datasource",
+        "uid": "pyroscope"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "profile",
+          "profileTypeId": "wall:cpu:nanoseconds:wall:nanoseconds",
+          "labelSelector": "{service_name=\"$profile_service\"}",
+          "groupBy": []
+        }
+      ],
+      "id": 12
+    }
+  ]
+}

@@ -97,7 +97,8 @@ kubectl -n blackbox get pods -w
 
 Expect: 4 Postgres StatefulSet pods, redis, the 6 services + frontend (2
 replicas each — HPA minimum), and the observability pods (otel-collector,
-tempo, loki, promtail, prometheus, grafana, kube-state-metrics, exporters).
+tempo, loki, promtail, prometheus, pyroscope, grafana, kube-state-metrics,
+exporters).
 
 Sanity checks:
 
@@ -346,6 +347,44 @@ kube-state-metrics (pod CPU/mem, replica/HPA state). All targets should show
 
 ![Prometheus targets, all up](images/prometheus-targets.png)
 
+### Profiles (Pyroscope)
+
+Every Node service continuously pushes **wall, CPU and heap profiles** to
+Pyroscope ([`_shared/profiling.ts`](../blackbox/services/_shared/profiling.ts),
+started by a one-line import in each service). The profile's app name is
+`OTEL_SERVICE_NAME`, so profiles and traces agree on the service's identity.
+Browse them in Explore → **Pyroscope** — profile type `wall-cpu`, label
+selector `{service_name="order-service"}` — or hit the raw Pyroscope UI on
+http://localhost:4040 (compose).
+
+The headline feature is **traces → profiles**: open any trace, click a span,
+and the span detail offers *Profiles for this span* right next to *Logs for
+this span* — with the span-scoped flame graph embedded in the drawer:
+
+![Span detail with logs + profiles buttons and embedded flame graph](images/grafana-traces-to-profiles.png)
+
+Clicking it opens the profile in Explore, filtered to that exact span id —
+this is the CPU time of *one request*, not the whole process:
+
+![Explore: span-scoped profile with Span ID filter](images/grafana-span-profiles-flamegraph.png)
+
+How the join works (all provisioned, nothing to configure):
+
+- The Tempo datasource's `tracesToProfiles` block points at the Pyroscope
+  datasource and maps the span's `service.name` to the `service_name` profile
+  label.
+- Grafana only shows the button when a span carries a `pyroscope.profile.id`
+  attribute. Grafana ships SDK integrations for Go/Java/Python/Ruby but not
+  Node, so `profiling.ts` includes a ~20-line span processor (mirroring
+  [otel-profiling-go](https://github.com/grafana/otel-profiling-go)): every
+  **local root span** gets the attribute, and the profiler samples collected
+  while it runs are labeled with `span_id` — Pyroscope indexes that label
+  specially and serves the per-span flame graph. Async continuations count
+  too: outbox worker jobs and the realtime fanout get their own span profiles.
+- Caveat (`ponytail:`): the sample labels are process-global, so overlapping
+  requests can cross-attribute samples. Fine for a POC; per-async-context
+  propagation is what an official Node integration would add.
+
 ### Dashboards
 
 Folder **Blackbox** in Grafana:
@@ -360,9 +399,45 @@ Folder **Blackbox** in Grafana:
 - **Outbox health (pg-boss)** — queue depth by state, job throughput,
   dead-letter queue size (red when non-zero), and the failed-job log stream
   (see next section).
+- **Order traceability** — the drill-down board described next.
 
 Grafana also has direct SQL datasources for all 4 Postgres DBs and Redis, so
 you can inspect rows (Explore → e.g. **auth_db**) without port-forwarding.
+
+### The order-traceability dashboard: one order, every signal
+
+[order-traceability.json](../blackbox/observability/grafana/dashboards/order-traceability.json)
+ties the whole stack together around a single question: *what happened to
+order N?* Three textbox variables — **order id**, **user id**, **trace id** —
+re-key every panel.
+
+![Order traceability: search, TraceQL results, trace logs](images/grafana-order-traceability-search.png)
+
+The workflow, top to bottom:
+
+1. **Order lifecycle events** (Loki) — one row per lifecycle step, matched by
+   `order_id` *or* `user_id`: `POST /orders` (created) → `POST /payments`
+   (payment pending) → the outbox job's `PATCH /orders/:id/status` (paid) →
+   `payment.succeeded` (finalized). Every `trace_id` cell is a **data link**:
+   *Load into this dashboard* rewrites the dashboard variables so all panels
+   below jump to that purchase; *Open trace in Explore* goes straight to Tempo.
+2. **Traces touching order N** — a TraceQL search (`{ span.order.id = N }`)
+   over the domain attributes tagged in `_shared/otel.ts`; typically two hits,
+   the order's creation and its payment.
+3. **Every log line for the trace** — all services, joined on the `trace_id`
+   the access-log middleware stamps on each line.
+4. **Trace waterfall** — the full cross-service trace; spans link onward to
+   logs and span-scoped profiles (previous section).
+5. **DB truth + event bus** — the order row from `order_db`, its payments from
+   `payment_db` (direct SQL datasources), and the Redis `publish` rate feeding
+   the websocket fanout.
+6. **Service graph & RED** — the Tempo-metrics-generator service map plus p95
+   latency (the dots are **exemplars** — each links to its trace) and
+   request/error rates.
+7. **CPU flame graph** — Pyroscope, switchable per service via the
+   *flame graph service* variable.
+
+![Order traceability: DB rows, service graph, RED with exemplars, flame graph](images/grafana-order-traceability-bottom.png)
 
 ### Outbox, retries, and the DLQ
 
@@ -432,4 +507,5 @@ events.
 | ArgoCD deploys old manifests | `targetRevision` still pins the merged feature branch — point it at `main` and push your changes to the remote; ArgoCD pulls from GitHub, not your working copy. |
 | Manual `kubectl` change keeps reverting | ArgoCD `selfHeal` — that's GitOps working as intended. Change it in git, or delete the Application. |
 | Grafana panels empty | No traffic yet — click through a purchase or run the smoke tests; Tempo-derived metrics lag ~1 min. |
+| *Profiles for this span* button missing | Only **local root spans** (the first span each service creates) carry `pyroscope.profile.id` — click the service's entry span, not a middleware/pg child span. Profiles also upload every ~10s, so a just-started service has none yet. |
 | Tempo/Loki history gone after pod restart | Expected — obs storage is `emptyDir` on k8s (POC shortcut). |

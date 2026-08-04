@@ -1,3 +1,4 @@
+import "../../_shared/profiling"; // must run before anything CPU-heavy
 import { createServer } from "node:http";
 import Redis from "ioredis";
 import { Server } from "socket.io";
