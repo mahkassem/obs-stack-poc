@@ -1,5 +1,9 @@
 # Plan: Blackbox e-commerce microservices POC
 
+> **Historical** — the pre-build design doc, kept as-is. Some details are
+> superseded (everything shipped as TypeScript, not `.js`; observability, HPA,
+> and ArgoCD came later). Current docs live in [`docs/`](docs/architecture.md).
+
 ## Context
 
 We're building a from-scratch reference ("blackbox pattern") e-commerce app that

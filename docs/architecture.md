@@ -1,0 +1,191 @@
+# Architecture
+
+How the blackbox stack fits together. For running it, see the
+[blackbox README](../blackbox/README.md); for endpoint details, see the
+[API reference](api.md).
+
+## Services
+
+| Service | Port | Owns | Responsibility |
+|---|---|---|---|
+| frontend | 8080 (host) | — | React SPA served by nginx; nginx is also the single origin proxy |
+| api-gateway | 4000 | — | Path-rewriting reverse proxy ([http-proxy-middleware](../blackbox/services/api-gateway/src/index.ts)); no body parsing, streams through |
+| auth-service | 4001 | auth_db | Register/login (bcrypt), issues HS256 JWTs |
+| product-service | 4002 | product_db | Product catalog; seeds 3 demo products on first boot |
+| order-service | 4003 | order_db | Creates orders (snapshots price from product-service), publishes events |
+| payment-service | 4004 | payment_db | Fake payment (always succeeds), flips order to `paid`, publishes events |
+| realtime-service | 4005 | — | socket.io; subscribes to Redis `events`, fans out to per-user rooms |
+
+Plus infrastructure: 4× Postgres 16 (database-per-service), Redis 7 (pub/sub
+only — no caching, no persistence semantics relied on), and the observability
+stack (below).
+
+## Request flow
+
+The browser only ever talks to one origin. nginx inside the frontend
+container ([nginx.conf](../blackbox/frontend/nginx.conf)) routes:
+
+- `/api/` → api-gateway:4000
+- `/otlp/` → otel-collector:4318 (browser trace spans)
+- `/socket.io/` → realtime-service:4005 (websocket upgrade)
+- everything else → the SPA
+
+The same service names/ports resolve in both compose and k8s, so one nginx
+config serves both. No CORS anywhere.
+
+```mermaid
+flowchart LR
+    B[Browser] -->|"/api/*"| N[nginx]
+    B -->|"/socket.io"| N
+    B -->|"/otlp (traces)"| N
+    N --> GW[api-gateway :4000]
+    N --> RT[realtime-service :4005]
+    N --> COL[otel-collector :4318]
+    GW --> AU[auth-service :4001]
+    GW --> PR[product-service :4002]
+    GW --> OR[order-service :4003]
+    GW --> PA[payment-service :4004]
+    OR -->|"GET /products/:id (price snapshot)"| PR
+    PA -->|"PATCH /orders/:id/status (x-internal-token)"| OR
+    OR -->|publish| RD[(Redis 'events')]
+    PA -->|publish| RD
+    RD -->|subscribe| RT
+    AU --- ADB[(auth_db)]
+    PR --- PDB[(product_db)]
+    OR --- ODB[(order_db)]
+    PA --- PayDB[(payment_db)]
+```
+
+The gateway rewrites paths ([index.ts:7-28](../blackbox/services/api-gateway/src/index.ts)):
+`/api/auth/*` has the whole prefix stripped; `/api/products|orders|payments`
+only lose `/api`. See the [API reference](api.md#gateway-routing) for the table.
+
+## Service-to-service calls
+
+Only two, both plain `fetch`:
+
+1. **order → product**: `POST /orders` fetches `GET /products/:id` to snapshot
+   the current price into `amount_cents` (orders don't drift when prices change).
+2. **payment → order**: `POST /payments` calls `PATCH /orders/:id/status` to
+   flip the order to `paid`. This endpoint is guarded by `requireInternal`
+   ([auth.ts](../blackbox/services/_shared/auth.ts)) — a shared
+   `x-internal-token` header, not a user JWT.
+
+## Events (Redis pub/sub → websockets)
+
+order-service and payment-service `PUBLISH` JSON to a single Redis channel
+`events`:
+
+```json
+{ "type": "order.created", "userId": 1, "data": { "...": "..." }, "at": "ISO-8601", "otel": { "traceparent": "..." } }
+```
+
+Event types: `order.created`, `order.updated`, `payment.succeeded`.
+
+[realtime-service](../blackbox/services/realtime-service/src/index.ts)
+subscribes and emits each event to the socket.io room `user:<userId>` — only
+the owning user sees their events. Clients join their room implicitly: the
+socket.io handshake carries the JWT (`auth.token`), and the connection is
+rejected if it doesn't verify.
+
+The `otel` field carries the publisher's trace context so the trace survives
+the pub/sub hop (see below).
+
+## Data
+
+Database-per-service; each owning service has a `schema.sql` applied at boot
+(`CREATE TABLE IF NOT EXISTS` — no migration tool, deliberate POC shortcut):
+
+- [auth-service/schema.sql](../blackbox/services/auth-service/schema.sql) — `users` (unique email, bcrypt hash)
+- [product-service/schema.sql](../blackbox/services/product-service/schema.sql) — `products` (`price_cents`, `stock`)
+- [order-service/schema.sql](../blackbox/services/order-service/schema.sql) — `orders` (`status`: `pending` → `paid`)
+- [payment-service/schema.sql](../blackbox/services/payment-service/schema.sql) — `payments` (`status`: always `succeeded`)
+
+Cross-service references (`orders.user_id`, `payments.order_id`) are plain
+integers — no foreign keys across databases, by definition.
+
+## Observability
+
+The most deliberate part of the stack. Three signals, all correlated by
+`trace_id`.
+
+### Tracing
+
+- **Node services**: zero-code OTel — the SDK is loaded via
+  `NODE_OPTIONS=--require @opentelemetry/auto-instrumentations-node/register`
+  (compose sets it in the shared `x-otel` env anchor; k8s via a kustomize
+  patch). express, http/fetch, pg, ioredis, and socket.io are auto-instrumented.
+- **Browser**: [frontend/src/otel.ts](../blackbox/frontend/src/otel.ts) runs a
+  `WebTracerProvider` with fetch instrumentation, exporting to same-origin
+  `/otlp/v1/traces` — so traces *start in the browser* and continue through the
+  gateway into the services.
+- **Domain tagging**: [\_shared/otel.ts](../blackbox/services/_shared/otel.ts)
+  is the hub. `tagUser()` (called from `requireAuth`) puts `user.id` on the
+  active span; `tagOrder()` puts `order.id` on it and stashes it for the access
+  log.
+- **Across the Redis hop**: publishers call `eventContext()`
+  (`propagation.inject`) to embed the trace context in the event payload;
+  realtime-service wraps its fanout in `continueEvent()` (`propagation.extract`
+  + a CONSUMER span). One trace covers browser → gateway → order → payment →
+  Redis → websocket fanout.
+
+### Logs
+
+The `observability` middleware in `_shared/otel.ts` emits exactly one JSON
+line per request — `msg`, `method`, `path`, `status`, `duration_ms`,
+`trace_id`, `span_id`, `user_id`, `order_id` — and skips `/healthz` so probes
+don't drown the signal. Promtail ships all container stdout to Loki; Grafana
+derived fields turn `trace_id` into a click-through to Tempo.
+
+### Metrics
+
+- otel-collector ([config](../blackbox/observability/otel-collector.yaml))
+  receives OTLP (grpc 4317 / http 4318), sends traces to Tempo and exposes
+  service metrics to Prometheus on :8889. On compose it also runs a
+  `docker_stats` receiver for per-container CPU/mem.
+- Tempo's metrics-generator derives RED + service-graph metrics from traces and
+  remote-writes them into Prometheus (which runs with
+  `--web.enable-remote-write-receiver` and exemplar storage) — that's what
+  powers Grafana's service graph.
+- Prometheus also scrapes node-exporter, redis-exporter, one postgres-exporter
+  per DB, and (k8s only) kubelet cAdvisor + kube-state-metrics.
+- Grafana provisions all datasources (Prometheus, Loki, Tempo, Redis, the 4
+  Postgres DBs) and two dashboards from
+  [observability/grafana/provisioning/](../blackbox/observability/grafana/provisioning/).
+
+## Deploy targets
+
+| Target | Entry point | Notes |
+|---|---|---|
+| Docker Compose (primary) | [blackbox/docker-compose.yml](../blackbox/docker-compose.yml) | Everything incl. full obs stack; host ports 8080 (app), 3000 (Grafana), 9090 (Prometheus) |
+| Kubernetes | `kubectl apply -k blackbox/k8s/` | Kustomize; see below |
+| kind (local k8s) | [terraform/kind/](../blackbox/terraform/kind/) | Terraform-managed local cluster; walkthrough in the blackbox README |
+| AWS EKS | [terraform/eks/](../blackbox/terraform/eks/) | Skeleton only (VPC + EKS + ECR) — validated, never applied |
+| ArgoCD | [argocd/](../blackbox/argocd/) | AppProject + auto-sync Application (prune + selfHeal) over `blackbox/k8s/` |
+
+The [k8s kustomization](../blackbox/k8s/kustomization.yaml) does the heavy
+lifting: it generates ConfigMaps for all observability configs and applies two
+patches to every Deployment — one strips `spec.replicas` and adds resource
+requests (`cpu: 100m` / `memory: 128Mi`) so the HPAs own scaling, and one
+injects the OTel env vars, with `OTEL_SERVICE_NAME` taken from the pod's `app`
+label via fieldRef.
+
+**Autoscaling**: [hpa.yaml](../blackbox/k8s/hpa.yaml) defines one HPA per
+stateless service + frontend (7 total): min 2, max 5, target 70% CPU. Requires
+metrics-server.
+
+## Gotchas / known issues
+
+- **Duplicated observability configs**: `blackbox/observability/*` (compose)
+  and `blackbox/k8s/observability/*-config.yaml` (k8s ConfigMap sources) are
+  deliberate copies — kustomize can't reference files outside its root. If you
+  change a collector/Tempo/Loki/datasource config, **change both**.
+- **ArgoCD branch pin**: [argocd/application.yaml](../blackbox/argocd/application.yaml)
+  still sets `targetRevision` to a merged feature branch
+  (`claude/argocd-k8s-autoscaling-3ecd14`); point it at `main` before relying
+  on auto-sync.
+- **Nothing persists in the obs stack on k8s** — Tempo/Loki/Prometheus/Grafana
+  use `emptyDir`; a pod restart wipes history.
+- Security shortcuts are POC-deliberate and marked with `ponytail:` comments —
+  shared HS256 secret, shared internal token, committed dev-grade k8s Secret.
+  See "Deliberate shortcuts" in the [blackbox README](../blackbox/README.md).
