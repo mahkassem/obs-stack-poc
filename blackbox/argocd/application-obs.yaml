@@ -1,15 +1,17 @@
+# Obs cluster: Grafana/Prometheus/Loki/Tempo/Pyroscope (k8s/observability).
+# ArgoCD runs on this cluster, so the destination is in-cluster.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: blackbox
+  name: blackbox-obs
   namespace: argocd
 spec:
   project: blackbox
   source:
     repoURL: https://github.com/mahkassem/obs-stack-poc.git
     # ponytail: pinned to the feature branch for the POC; move to main on merge.
-    targetRevision: claude/argocd-k8s-autoscaling-3ecd14
-    path: blackbox/k8s
+    targetRevision: claude/multi-cluster-k8s-observability-790e13
+    path: blackbox/k8s/observability
   destination:
     server: https://kubernetes.default.svc
     namespace: blackbox

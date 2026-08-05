@@ -227,32 +227,101 @@ click-through to Tempo.
 | Target | Entry point | Notes |
 |---|---|---|
 | Docker Compose (primary) | [blackbox/docker-compose.yml](../blackbox/docker-compose.yml) | Everything incl. full obs stack; host ports 8080 (app), 3000 (Grafana), 9090 (Prometheus) |
-| Kubernetes | `kubectl apply -k blackbox/k8s/` | Kustomize; see below |
-| kind (local k8s) | [terraform/kind/](../blackbox/terraform/kind/) | Terraform-managed local cluster; walkthrough in the blackbox README |
+| Kubernetes — app cluster | `kubectl apply -k blackbox/k8s/app/` | App, DBs, and the telemetry edge; see below |
+| Kubernetes — obs cluster | `kubectl apply -k blackbox/k8s/observability/` | Grafana/Prometheus/Loki/Tempo/Pyroscope |
+| kind (local k8s) | [terraform/kind/](../blackbox/terraform/kind/) | Two clusters (`blackbox-app`, `blackbox-obs`) on the shared `kind` docker network; wired by [scripts/setup-clusters.sh](../blackbox/scripts/setup-clusters.sh) |
 | AWS EKS | [terraform/eks/](../blackbox/terraform/eks/) | Skeleton only (VPC + EKS + ECR) — validated, never applied |
-| ArgoCD | [argocd/](../blackbox/argocd/) | AppProject + auto-sync Application (prune + selfHeal) over `blackbox/k8s/` |
+| ArgoCD | [argocd/](../blackbox/argocd/) | Runs on the obs cluster; AppProject + two auto-sync Applications (prune + selfHeal), one per cluster |
 
-The [k8s kustomization](../blackbox/k8s/kustomization.yaml) does the heavy
-lifting: it generates ConfigMaps for all observability configs and applies two
-patches to every Deployment — one strips `spec.replicas` and adds resource
-requests (`cpu: 100m` / `memory: 128Mi`) so the HPAs own scaling, and one
-injects the OTel env vars, with `OTEL_SERVICE_NAME` taken from the pod's `app`
-label via fieldRef.
+## Two-cluster topology
 
-**Autoscaling**: [hpa.yaml](../blackbox/k8s/hpa.yaml) defines one HPA per
+The k8s deployment is split so observability can be operated (and later
+hosted) separately from the app. Cluster 1 (`blackbox-app`) runs the
+application and a thin **telemetry edge**; cluster 2 (`blackbox-obs`) runs
+the observability backends plus ArgoCD, which deploys to both clusters. All
+telemetry crosses the cluster boundary as *pushes* from the app side, so the
+obs cluster needs no scrape access into the app cluster:
+
+```mermaid
+flowchart LR
+    subgraph C1["cluster 1: blackbox-app (k8s/app)"]
+        SVC[services + frontend]
+        DBS[(4x Postgres + Redis)]
+        COL[otel-collector]
+        PAG[prom-agent]
+        PT[promtail DaemonSet]
+        EXP[exporters + kube-state-metrics]
+        SVC --> COL
+        PAG --> COL
+        PAG --> EXP
+    end
+    subgraph C2["cluster 2: blackbox-obs (k8s/observability)"]
+        TEMPO[Tempo]
+        PROM[Prometheus]
+        LOKI[Loki]
+        PYRO[Pyroscope]
+        GRAF[Grafana]
+        CD[ArgoCD]
+    end
+    COL -->|"OTLP traces :30318"| TEMPO
+    PAG -->|"remote_write :30990"| PROM
+    PT -->|"push :30310"| LOKI
+    SVC -->|"profiles :30440"| PYRO
+    GRAF -->|"SQL/Redis :3043x"| DBS
+    CD -->|"deploys k8s/app"| C1
+```
+
+The pieces:
+
+- **App cluster telemetry edge** — otel-collector (OTLP ingest, forwards
+  traces to Tempo), a Prometheus in **agent mode**
+  ([prom-agent-config.yaml](../blackbox/k8s/app/prom-agent-config.yaml)) that
+  scrapes everything local (collector, exporters, kube-state-metrics, kubelet
+  cAdvisor) and remote-writes it to the obs Prometheus, and promtail pushing
+  pod logs to Loki. Labels are unchanged, so all dashboards work as before.
+- **Cross-cluster networking** — both kind clusters sit on the shared `kind`
+  docker network (the local stand-in for "same VPC"). Everything that crosses
+  clusters goes through fixed NodePorts
+  ([app](../blackbox/k8s/app/external-services.yaml),
+  [obs](../blackbox/k8s/observability/external-services.yaml)), addressed by
+  the peer's node container name (`blackbox-obs-control-plane`,
+  `blackbox-app-control-plane`). Pods resolve those names via a CoreDNS
+  `hosts` entry that [setup-clusters.sh](../blackbox/scripts/setup-clusters.sh)
+  pins to the peer's docker-network IP on each cluster.
+- **ArgoCD multi-cluster** — ArgoCD lives on the obs cluster.
+  `blackbox-obs` deploys in-cluster; `blackbox-app` targets
+  `https://blackbox-app-control-plane:6443`, registered declaratively by the
+  setup script (a `cluster` Secret built from `kind get kubeconfig
+  --internal`). The same CoreDNS entry makes the API server name resolvable.
+- **Grafana → app cluster** — the direct SQL/Redis datasources (used by the
+  order-traceability dashboard) dial back into the app cluster's DB NodePorts.
+  This is the only obs→app dependency.
+
+The [app kustomization](../blackbox/k8s/app/kustomization.yaml) does the
+per-Deployment heavy lifting: it generates ConfigMaps for the edge configs and
+applies two patches — one strips `spec.replicas` and adds resource requests
+(`cpu: 100m` / `memory: 128Mi`) so the HPAs own scaling, and one injects the
+OTel env vars, with `OTEL_SERVICE_NAME` taken from the pod's `app` label via
+fieldRef.
+
+**Autoscaling**: [hpa.yaml](../blackbox/k8s/app/hpa.yaml) defines one HPA per
 stateless service + frontend (7 total): min 2, max 5, target 70% CPU. Requires
-metrics-server.
+metrics-server (app cluster only).
 
 ## Gotchas / known issues
 
 - **Duplicated observability configs**: `blackbox/observability/*` (compose)
-  and `blackbox/k8s/observability/*-config.yaml` (k8s ConfigMap sources) are
-  deliberate copies — kustomize can't reference files outside its root. If you
-  change a collector/Tempo/Loki/datasource config, **change both**.
-- **ArgoCD branch pin**: [argocd/application.yaml](../blackbox/argocd/application.yaml)
-  still sets `targetRevision` to a merged feature branch
-  (`claude/argocd-k8s-autoscaling-3ecd14`); point it at `main` before relying
-  on auto-sync.
+  and the k8s ConfigMap sources (`blackbox/k8s/observability/*-config.yaml`,
+  `blackbox/k8s/app/*-config.yaml`) are deliberate copies — kustomize can't
+  reference files outside its root. If you change a collector/Tempo/Loki/
+  datasource config, **change both** (they diverge only in cross-cluster
+  endpoints).
+- **ArgoCD branch pin**: [application-app.yaml](../blackbox/argocd/application-app.yaml)
+  and [application-obs.yaml](../blackbox/argocd/application-obs.yaml) pin
+  `targetRevision` to the feature branch; point them at `main` after merge.
+- **Cross-cluster endpoints are unauthenticated NodePorts** — fine on a local
+  docker network, but the real-VPC version wants LBs/mesh + auth in front of
+  Tempo/Loki/Prometheus/Pyroscope and the DB ports.
 - **Nothing persists in the obs stack on k8s** — Tempo/Loki/Prometheus/Grafana
   use `emptyDir`; a pod restart wipes history.
 - Security shortcuts are POC-deliberate and marked with `ponytail:` comments —

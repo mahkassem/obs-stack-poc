@@ -1,33 +1,5 @@
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: prometheus
-  namespace: blackbox
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: blackbox-prometheus
-rules:
-  - apiGroups: [""]
-    resources: [nodes, nodes/metrics, nodes/proxy, services, endpoints, pods]
-    verbs: [get, list, watch]
-  - nonResourceURLs: ["/metrics", "/metrics/cadvisor"]
-    verbs: [get]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: blackbox-prometheus
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: blackbox-prometheus
-subjects:
-  - kind: ServiceAccount
-    name: prometheus
-    namespace: blackbox
----
+# No RBAC/ServiceAccount: the cadvisor node scrape moved to the app cluster's
+# prom-agent; this Prometheus only scrapes in-cluster static targets.
 apiVersion: v1
 kind: Service
 metadata:
@@ -54,7 +26,6 @@ spec:
       labels:
         app: prometheus
     spec:
-      serviceAccountName: prometheus
       containers:
         - name: prometheus
           image: prom/prometheus:v2.55.1

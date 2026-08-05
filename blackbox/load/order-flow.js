@@ -15,6 +15,10 @@ import { Counter, Rate, Trend } from "k6/metrics";
 
 const BASE = __ENV.BASE_URL || "http://localhost/api";
 const VUS = Number(__ENV.VUS || 20);
+// RATE=<n> switches to open-model load: n purchase flows started per second
+// regardless of how slow responses get (each flow is ~5-7 HTTP requests:
+// order + payment + settlement polls). RATE=20 ≈ 100+ req/s.
+const RATE = Number(__ENV.RATE || 0);
 
 const settlement = new Trend("order_settlement_ms", true);
 const settled = new Counter("orders_settled");
@@ -23,15 +27,24 @@ const settlementFailure = new Rate("settlement_failure");
 
 export const options = {
   scenarios: {
-    purchase: {
-      executor: "ramping-vus",
-      startVUs: 0,
-      stages: [
-        { duration: "1m", target: VUS }, // ramp — HPAs start reacting
-        { duration: "3m", target: VUS }, // sustain — scale-out settles
-        { duration: "30s", target: 0 }, // drain
-      ],
-    },
+    purchase: RATE
+      ? {
+          executor: "constant-arrival-rate",
+          rate: RATE,
+          timeUnit: "1s",
+          duration: "3m",
+          preAllocatedVUs: RATE * 10, // flows overlap while settlement polls
+          maxVUs: RATE * 20,
+        }
+      : {
+          executor: "ramping-vus",
+          startVUs: 0,
+          stages: [
+            { duration: "1m", target: VUS }, // ramp — HPAs start reacting
+            { duration: "3m", target: VUS }, // sustain — scale-out settles
+            { duration: "30s", target: 0 }, // drain
+          ],
+        },
   },
   thresholds: {
     http_req_failed: ["rate<0.01"],

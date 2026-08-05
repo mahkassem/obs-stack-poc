@@ -1,3 +1,8 @@
+# Cluster 1 (kind-blackbox-app): the application, its data stores, and the
+# telemetry edge (otel-collector, prom-agent, promtail, exporters, KSM).
+# The observability backends live in ../observability on cluster 2; all
+# cross-cluster traffic goes to blackbox-obs-control-plane NodePorts
+# (name resolved via a CoreDNS hosts entry added by scripts/setup-clusters.sh).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -17,48 +22,23 @@ resources:
   - frontend.yaml
   - ingress.yaml
   - hpa.yaml
-  - observability/otel-collector.yaml
-  - observability/tempo.yaml
-  - observability/loki.yaml
-  - observability/promtail.yaml
-  - observability/prometheus.yaml
-  - observability/pyroscope.yaml
-  - observability/kube-state-metrics.yaml
-  - observability/exporters.yaml
-  - observability/grafana.yaml
+  - otel-collector.yaml
+  - promtail.yaml
+  - prom-agent.yaml
+  - kube-state-metrics.yaml
+  - exporters.yaml
+  - external-services.yaml
 
-# Config files for the observability pods. tempo/loki/datasources/tracing.json
-# are copies of ../observability/* (kustomize can't reference outside its root
-# — ponytail: two copies beat a custom build step; keep them in sync).
 configMapGenerator:
   - name: otel-collector-config
     namespace: blackbox
-    files: [observability/otel-collector-config.yaml]
-  - name: tempo-config
-    namespace: blackbox
-    files: [observability/tempo-config.yaml]
-  - name: loki-config
-    namespace: blackbox
-    files: [observability/loki-config.yaml]
+    files: [otel-collector-config.yaml]
   - name: promtail-config
     namespace: blackbox
-    files: [observability/promtail-config.yaml]
-  - name: prometheus-config
+    files: [promtail-config.yaml]
+  - name: prom-agent-config
     namespace: blackbox
-    files: [observability/prometheus-config.yaml]
-  - name: grafana-datasources
-    namespace: blackbox
-    files: [observability/grafana-datasources.yaml]
-  - name: grafana-dashboard-provider
-    namespace: blackbox
-    files: [observability/grafana-dashboard-provider.yaml]
-  - name: grafana-dashboards
-    namespace: blackbox
-    files:
-      - observability/dashboards/infra-health.json
-      - observability/dashboards/outbox-health.json
-      - observability/dashboards/tracing.json
-      - observability/dashboards/order-traceability.json
+    files: [prom-agent-config.yaml]
 
 patches:
   # All deployments: cpu request (required for the HPAs) and drop the fixed
@@ -112,4 +92,4 @@ patches:
         value: { name: OTEL_NODE_RESOURCE_DETECTORS, value: "env,host,os,process,serviceinstance" }
       - op: add
         path: /spec/template/spec/containers/0/env/-
-        value: { name: PYROSCOPE_SERVER_ADDRESS, value: http://pyroscope:4040 }
+        value: { name: PYROSCOPE_SERVER_ADDRESS, value: http://blackbox-obs-control-plane:30440 }

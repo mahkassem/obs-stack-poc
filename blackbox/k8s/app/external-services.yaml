@@ -1,0 +1,53 @@
+# NodePorts the obs cluster dials into: Grafana's direct Postgres/Redis
+# datasources (order-traceability dashboard). Reached from cluster 2 as
+# blackbox-app-control-plane:<nodePort> on the shared kind docker network.
+# ponytail: dev-only exposure on a local docker network; use LB/mesh + auth for real.
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-db-ext
+  namespace: blackbox
+spec:
+  type: NodePort
+  selector: { app: auth-db }
+  ports: [{ port: 5432, nodePort: 30432 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: product-db-ext
+  namespace: blackbox
+spec:
+  type: NodePort
+  selector: { app: product-db }
+  ports: [{ port: 5432, nodePort: 30433 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-db-ext
+  namespace: blackbox
+spec:
+  type: NodePort
+  selector: { app: order-db }
+  ports: [{ port: 5432, nodePort: 30434 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment-db-ext
+  namespace: blackbox
+spec:
+  type: NodePort
+  selector: { app: payment-db }
+  ports: [{ port: 5432, nodePort: 30435 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-ext
+  namespace: blackbox
+spec:
+  type: NodePort
+  selector: { app: redis }
+  ports: [{ port: 6379, nodePort: 30379 }]
