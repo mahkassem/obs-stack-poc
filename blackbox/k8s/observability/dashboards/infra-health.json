@@ -143,6 +143,56 @@
         { "expr": "redis_connected_clients", "legendFormat": "clients", "refId": "B" },
         { "expr": "redis_memory_used_bytes / 1024 / 1024", "legendFormat": "memory (MiB)", "refId": "C" }
       ]
+    },
+    {
+      "type": "row",
+      "title": "Edge (nginx) — the front door, in front of every service",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 28 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Edge connections by state — leading indicator",
+      "description": "Idle is ~2. Under the port-exhaustion failure these hit active 616 / waiting 601 while the request rate was still climbing, so they move BEFORE users see 502s. Note nginx_connections_accepted vs _handled does NOT catch this: those track INBOUND connection acceptance, and this failure is on the OUTBOUND (upstream) side.",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 29 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "none" }, "overrides": [] },
+      "targets": [
+        { "expr": "nginx_connections_active", "legendFormat": "active", "refId": "A" },
+        { "expr": "nginx_connections_waiting", "legendFormat": "waiting", "refId": "B" },
+        { "expr": "nginx_connections_writing", "legendFormat": "writing", "refId": "C" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Edge upstream connect failures/s",
+      "description": "502s where upstream_connect_s is '-': nginx never established a connection, so the request reached no service and appears in no service log. Non-zero here means the edge itself is the fault — exhausted ephemeral ports, or the upstream is down.",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 29 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": { "defaults": { "unit": "none" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum(rate({service=\"frontend\"} | json | status=502 | upstream_connect_s=\"-\" [1m]))",
+          "legendFormat": "connect failures/s",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Edge responses/s by status",
+      "description": "From the nginx JSON access log. 5xx here that do NOT appear in service logs means the request never reached a service.",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 29 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "fieldConfig": { "defaults": { "unit": "none" }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum by (status) (rate({service=\"frontend\"} | json | __error__=`` [1m]))",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ]
     }
   ]
 }

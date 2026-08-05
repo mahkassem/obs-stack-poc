@@ -8,6 +8,10 @@ spec:
     app: frontend
   ports:
     - port: 80
+      name: http
+    # stub_status, scraped by nginx-exporter. Not routed by the ingress.
+    - port: 8081
+      name: stub-status
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -30,6 +34,7 @@ spec:
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 80
+            - containerPort: 8081
           readinessProbe:
             httpGet:
               path: /
