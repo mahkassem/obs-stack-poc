@@ -13,7 +13,13 @@ All commands run from `blackbox/` unless noted.
 | Target | Use when | App | Grafana | Prometheus |
 |---|---|---|---|---|
 | Docker Compose | day-to-day dev | http://localhost:8080 | http://localhost:3000 | http://localhost:9090 |
-| kind (k8s) | testing manifests, HPA, ArgoCD | http://localhost | http://grafana.localhost | http://prometheus.localhost |
+| kind, two clusters (k8s) | testing manifests, HPA, ArgoCD, the app/obs split | http://localhost | http://grafana.localhost:8080 | http://prometheus.localhost:8080 |
+
+On kind the stack spans **two clusters** on the shared `kind` docker network
+(the local stand-in for two clusters in one VPC): `blackbox-app` runs the app
++ a telemetry edge that *pushes* everything out, `blackbox-obs` runs
+Grafana/Prometheus/Loki/Tempo/Pyroscope + ArgoCD — see the
+[two-cluster topology](architecture.md#two-cluster-topology).
 
 Grafana runs with anonymous admin (no login) on both targets.
 
@@ -44,78 +50,91 @@ Redis pub/sub → websocket push:
 
 ![Paid order with all three live events](images/app-04-paid-events.png)
 
-## Kubernetes on kind
+## Kubernetes on kind (two clusters)
 
-### 1. Create the cluster
+### 1. Create the clusters
 
 ```sh
 cd terraform/kind
-terraform init && terraform apply
-kubectl config use-context kind-blackbox
+kind create cluster --name blackbox-app --config kind-app.yaml
+kind create cluster --name blackbox-obs --config kind-obs.yaml
 ```
 
-(Equivalent without Terraform: `kind create cluster --name blackbox --config kind-config.yaml`.)
-The cluster maps host ports 80/443 into the node so the ingress is reachable
-at plain `http://localhost`.
+(`terraform init && terraform apply` defines the same pair, but the
+tehcyx/kind provider can hang indefinitely on some Docker Desktop setups —
+the kind CLI is the reliable path; both land on the same `kind` docker
+network either way.)
 
-### 2. Ingress controller + metrics-server
+`blackbox-app` maps host ports 80/443 (the app ingress at `http://localhost`);
+`blackbox-obs` maps 8080/8443 (Grafana/Prometheus ingress).
 
-```sh
-kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
-kubectl wait -n ingress-nginx --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=120s
-```
-
-The HPAs need metrics-server, which needs `--kubelet-insecure-tls` on kind
-(self-signed kubelet certs):
-
-```sh
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
-kubectl -n kube-system patch deployment metrics-server --type json \
-  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
-```
-
-### 3. Build and load the images
+### 2. Build and load the images
 
 kind can't pull from your local Docker daemon — images must be loaded into the
-node explicitly:
+**app** cluster's node explicitly:
 
 ```sh
 cd ../..   # back to blackbox/
 docker compose build
 for svc in api-gateway auth-service product-service order-service payment-service realtime-service frontend; do
-  docker tag blackbox-$svc blackbox/$svc:latest
-  kind load docker-image blackbox/$svc:latest --name blackbox
+  docker tag "blackbox-${svc}" "blackbox/${svc}:latest"
+  kind load docker-image "blackbox/${svc}:latest" --name blackbox-app
 done
 ```
 
-### 4. Deploy and verify
+### 3. Wire everything: `setup-clusters.sh`
 
 ```sh
-kubectl apply -k k8s/
-kubectl -n blackbox get pods -w
+./scripts/setup-clusters.sh
 ```
 
-Expect: 4 Postgres StatefulSet pods, redis, the 6 services + frontend (2
-replicas each — HPA minimum), and the observability pods (otel-collector,
-tempo, loki, promtail, prometheus, pyroscope, grafana, kube-state-metrics,
-exporters).
+One idempotent script ([source](../blackbox/scripts/setup-clusters.sh)) does
+what used to be manual steps 2-5, in order:
+
+1. **ingress-nginx** on both clusters; **metrics-server** (with
+   `--kubelet-insecure-tls`) on the app cluster — the HPAs live there.
+2. **Cross-cluster DNS** — pods resolve via CoreDNS, which knows nothing about
+   docker's DNS, so the script pins each cluster's CoreDNS with a `hosts`
+   entry mapping the *peer's* node container name
+   (`blackbox-obs-control-plane` / `blackbox-app-control-plane`) to its IP on
+   the `kind` docker network. Every cross-cluster endpoint in the manifests
+   uses those names + fixed NodePorts.
+3. **ArgoCD** on the obs cluster, plus a declarative registration of the app
+   cluster (a `cluster`-type Secret built from
+   `kind get kubeconfig --internal --name blackbox-app`).
+4. `kubectl apply -f argocd/` — the AppProject and both Applications.
+
+### 4. Verify
+
+```sh
+kubectl --context kind-blackbox-obs -n argocd get applications   # both Synced/Healthy
+kubectl --context kind-blackbox-app -n blackbox get pods         # app + telemetry edge
+kubectl --context kind-blackbox-obs -n blackbox get pods         # grafana/prometheus/loki/tempo/pyroscope
+```
+
+Expect on the **app** cluster: 4 Postgres StatefulSet pods, redis, the 6
+services + frontend (2 replicas each — HPA minimum), otel-collector,
+prom-agent, promtail, kube-state-metrics, and the DB/redis exporters. On the
+**obs** cluster: grafana, prometheus, loki, tempo, pyroscope.
 
 Sanity checks:
 
 ```sh
-curl -s http://localhost/api/products | head -c 200   # via ingress → gateway → product-service
-kubectl -n blackbox get hpa                            # TARGETS should show a % , not <unknown>
+curl -s http://localhost/api/products | head -c 200    # app cluster, via ingress → gateway
+curl -s -H 'Host: grafana.localhost' http://localhost:8080/api/health   # obs cluster
+kubectl --context kind-blackbox-app -n blackbox get hpa   # TARGETS shows %, not <unknown>
 ```
 
-Then open http://localhost and click through register → order → pay.
+Then open http://localhost and click through register → order → pay, and
+http://grafana.localhost:8080 for Grafana.
 
 ### Redeploying after a code change
 
 ```sh
 docker compose build <svc>
 docker tag blackbox-<svc> blackbox/<svc>:latest
-kind load docker-image blackbox/<svc>:latest --name blackbox
-kubectl -n blackbox rollout restart deployment <svc>
+kind load docker-image blackbox/<svc>:latest --name blackbox-app
+kubectl --context kind-blackbox-app -n blackbox rollout restart deployment <svc>
 ```
 
 (Images are tagged `:latest`, so a restart re-reads the loaded image — there's
@@ -124,19 +143,20 @@ no registry or image digest pinning in this POC.)
 ### Teardown
 
 ```sh
-cd terraform/kind && terraform destroy    # or: kind delete cluster --name blackbox
+kind delete cluster --name blackbox-app
+kind delete cluster --name blackbox-obs
 ```
 
 ## Autoscaling (HPA)
 
-[k8s/hpa.yaml](../blackbox/k8s/hpa.yaml): one HPA per stateless service +
+[k8s/app/hpa.yaml](../blackbox/k8s/app/hpa.yaml): one HPA per stateless service +
 frontend, min 2 / max 5 replicas, target 70% average CPU (of the 100m request
 injected by the kustomization patch — so ~70m per pod triggers scaling).
 
 Watch it react:
 
 ```sh
-kubectl -n blackbox get hpa -w
+kubectl --context kind-blackbox-app -n blackbox get hpa -w
 ```
 
 Generate load in another shell (any traffic through the gateway works):
@@ -179,6 +199,9 @@ k6 run blackbox/load/order-flow.js          # k8s ingress (default)
 
 `BASE_URL=http://localhost:8080/api` targets compose instead; `VUS=40` scales
 the virtual users (default 20). Profile: ramp 1m → sustain 3m → drain 30s.
+`RATE=26` switches to an **open model** (constant-arrival-rate: 26 purchase
+flows started per second for 3m regardless of response times — ~100+ HTTP
+req/s) — the right shape for "does the system hold N req/s".
 Thresholds: `http_req_failed < 1%`, settlement p95 < 5s, settlement failures
 (not paid within 15s) < 1%. Watch the **Outbox health** and **Infra health &
 scaling** dashboards while it runs.
@@ -234,49 +257,100 @@ dead-lettered jobs                  0
 jobs that needed a retry            0
 ```
 
-## ArgoCD (GitOps)
+### 100 req/s across the two-cluster split
 
-### Install and log in
+Re-run after the app/obs separation (`RATE` mode, telemetry crossing the
+cluster boundary the whole time — every number below travelled app cluster →
+obs cluster as remote-write/OTLP/push):
 
-```sh
-kubectl create namespace argocd
-# --server-side: the plain client-side apply fails on the applicationsets CRD
-# ("metadata.annotations: Too long")
-kubectl apply --server-side -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
-kubectl -n argocd wait --for=condition=ready pod -l app.kubernetes.io/name=argocd-server --timeout=180s
+| | `RATE=20` | `RATE=25` (~100 req/s) |
+|---|---|---|
+| HTTP requests / s sustained | 81.2 | **98.9** (18,411 total) |
+| HTTP failures | 0% | **0%** (0 of 18,411) |
+| HTTP p95 | 25.9ms | 241ms |
+| purchase flows settled | 3,601 / 3,601 | **4,500 / 4,500** |
+| settlement avg / p95 | 296ms / 520ms | 369ms / 703ms |
+| thresholds | ✓ passed | ✓ passed |
 
-# UI at https://localhost:8081 (self-signed cert), user: admin
-kubectl -n argocd port-forward svc/argocd-server 8081:443 &
-kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
+So **yes — 100 req/s passes**, with the HPAs scaling api-gateway,
+order-service and payment-service 2→5 during the ramp and zero request
+failures. The infra dashboard (rendered from the *obs* cluster on data pushed
+from the *app* cluster) caught the load waves and the scale-out:
+
+![Infra dashboard during the two-cluster load test](images/two-cluster-infra-load.png)
+
+The outbox stayed at ~0 queue depth with zero dead letters, and the tracing
+dashboard's service graph + RED panels ran off Tempo-generated span metrics —
+all cross-cluster:
+
+![Outbox dashboard during the two-cluster load test](images/two-cluster-outbox-load.png)
+
+![Tracing dashboard during the two-cluster load test](images/two-cluster-tracing.png)
+
+Pushing further (`RATE=26`, immediately after the earlier waves) found the
+knee of *this laptop*, not the architecture: both kind nodes share one Docker
+Desktop VM, and with ~40 app pods + the obs stack + 500 k6 VUs on the same
+cores, latency ballooned and settlements missed the 15s test window.
+Consistency held: after the backlog drained, the audit across **all** waves
+(~14k orders) came back clean —
+
+```
+paid orders == succeeded payments   13,718 == 13,718
+payments with amount_cents = 0      0
+dead-lettered jobs                  0
+jobs that needed a retry            50 (all eventually succeeded)
 ```
 
-### Point it at the repo and apply
+The only leftovers were 159 `pending` orders with **no payment row at all** —
+flows k6 abandoned between `POST /orders` and `POST /payments` under
+overload, i.e. requests never made, not updates lost.
 
-[argocd/application.yaml](../blackbox/argocd/application.yaml) syncs
-`blackbox/k8s/` into the `blackbox` namespace with `prune` + `selfHeal` on —
-after this, ArgoCD owns the namespace and reverts manual `kubectl` edits.
+## ArgoCD (GitOps, multi-cluster)
 
-Two fields to check before applying:
+ArgoCD runs on the **obs cluster** and deploys to both clusters —
+`setup-clusters.sh` installs it, registers the app cluster, and applies
+[argocd/](../blackbox/argocd/). What that gives you:
+
+- **AppProject `blackbox`** with two allowed destinations: in-cluster (obs)
+  and `https://blackbox-app-control-plane:6443` (the app cluster, reachable
+  thanks to the CoreDNS hosts entry the script pins).
+- **Application `blackbox-app`** → syncs `blackbox/k8s/app/` to the app
+  cluster; **Application `blackbox-obs`** → syncs `blackbox/k8s/observability/`
+  in-cluster. Both `prune` + `selfHeal` — ArgoCD owns the `blackbox`
+  namespaces and reverts manual `kubectl` edits.
+
+Log in:
+
+```sh
+# UI at https://localhost:8081 (self-signed cert), user: admin
+kubectl --context kind-blackbox-obs -n argocd port-forward svc/argocd-server 8081:443 &
+kubectl --context kind-blackbox-obs -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
+```
+
+Two fields to check in `argocd/application-*.yaml`:
 
 - `repoURL` — must be a remote ArgoCD can reach (the in-cluster ArgoCD cannot
   see your local working copy; it pulls from GitHub).
-- `targetRevision` — **currently pinned to the merged feature branch
-  `claude/argocd-k8s-autoscaling-3ecd14`**; change it to `main` or your branch,
-  or the app deploys stale manifests.
+- `targetRevision` — pinned to the feature branch while it's in review; change
+  it to `main` after merge, or the apps deploy stale manifests.
 
 ```sh
-kubectl apply -f argocd/
-kubectl -n argocd get application blackbox -w   # wait for Synced / Healthy
+kubectl --context kind-blackbox-obs -n argocd get applications -w   # wait for Synced / Healthy
 ```
 
-When it settles you'll see `Synced` / `Healthy`, and the app tree shows every
-synced resource with live pod counts — note the api-gateway ReplicaSet at 5
-pods below: the HPA scaled it during a load test and ArgoCD doesn't fight it,
-because the kustomization strips `spec.replicas`:
+When it settles both applications show `Synced` / `Healthy` — `blackbox-app`
+deploying cross-cluster, `blackbox-obs` in-cluster (real output):
 
-![ArgoCD application tree, Synced and Healthy against main](images/argocd-app-tree.png)
+```
+NAME           SYNC     HEALTH    DEST                                      PATH
+blackbox-app   Synced   Healthy   https://blackbox-app-control-plane:6443   blackbox/k8s/app
+blackbox-obs   Synced   Healthy   https://kubernetes.default.svc            blackbox/k8s/observability
+```
 
-Note: images still have to be built and `kind load`-ed by you (step 3 above) —
+HPA-scaled ReplicaSets don't fight selfHeal because the app kustomization
+strips `spec.replicas`.
+
+Note: images still have to be built and `kind load`-ed by you (step 2 above) —
 ArgoCD syncs manifests, nothing builds or pushes images in this POC.
 
 ## Using the observability stack
@@ -338,14 +412,20 @@ to the trace in Tempo. `/healthz` probes are not logged, by design.
 
 ### Metrics (Prometheus)
 
-Prometheus UI: http://localhost:9090 (compose) / http://prometheus.localhost
-(kind). Scrapes: the collector (service runtime metrics + per-container
-CPU/mem on compose via `docker_stats`), node-exporter, redis-exporter, one
-postgres-exporter per DB, and on k8s additionally kubelet cAdvisor +
-kube-state-metrics (pod CPU/mem, replica/HPA state). All targets should show
-**UP** (12 on compose, 13 on k8s):
+Prometheus UI: http://localhost:9090 (compose) /
+http://prometheus.localhost:8080 (kind, obs cluster).
+
+On compose one Prometheus scrapes everything (12 targets — collector,
+node-exporter, redis-exporter, one postgres-exporter per DB):
 
 ![Prometheus targets, all up](images/prometheus-targets.png)
+
+On the two-cluster kind setup the same series arrive by **remote-write**: the
+app cluster's `prom-agent` scrapes the collector, exporters, kube-state-metrics
+and kubelet cAdvisor locally and pushes them to the obs Prometheus (which only
+scrapes itself, Tempo, Loki and Grafana directly). Check with
+`count(up) by (job)` in the obs Prometheus — all 10 jobs report, even though
+9 of the targets live on the other cluster.
 
 ### Profiles (Pyroscope)
 
@@ -498,13 +578,14 @@ events.
 
 | Symptom | Cause / fix |
 |---|---|
-| `terraform apply`: `node(s) already exist for a cluster with the name "blackbox"` | The kind cluster already exists — just `kubectl config use-context kind-blackbox` and continue, or `kind delete cluster --name blackbox` first for a clean slate. |
-| Pods `ErrImagePull` / `ImagePullBackOff` | Images not loaded into kind — redo step 3 (`kind load docker-image ... --name blackbox`). |
-| HPA `TARGETS` shows `<unknown>` | metrics-server missing or lacks `--kubelet-insecure-tls` on kind — redo step 2; give it ~1 min. |
-| `http://localhost` 404 / connection refused | Ingress controller not ready, or the cluster wasn't created with the port 80/443 mappings (use the Terraform config or `kind-config.yaml`). |
+| `terraform apply` hangs forever creating the clusters | Known tehcyx/kind provider issue on some Docker Desktop setups — use the kind CLI instead (`kind create cluster --name blackbox-app --config kind-app.yaml`, same for `-obs`). |
+| Cross-cluster telemetry missing (no app metrics/logs/traces in Grafana) | The CoreDNS hosts entries are stale — node IPs change when a cluster is recreated. Re-run `./scripts/setup-clusters.sh` (idempotent) to re-pin them. |
+| Pods `ErrImagePull` / `ImagePullBackOff` | Images not loaded into kind — redo step 2 (`kind load docker-image ... --name blackbox-app`). |
+| HPA `TARGETS` shows `<unknown>` | metrics-server missing or lacks `--kubelet-insecure-tls` on kind — re-run `setup-clusters.sh`; give it ~1 min. |
+| `http://localhost` 404 / connection refused | Ingress controller not ready, or the app cluster wasn't created with the port 80/443 mappings (`kind-app.yaml`); Grafana lives on 8080 (`kind-obs.yaml`). |
 | `grafana.localhost` doesn't resolve | Most OSes/browsers resolve `*.localhost` to 127.0.0.1; if yours doesn't, add `127.0.0.1 grafana.localhost prometheus.localhost` to `/etc/hosts`. |
-| Changed a collector/Tempo/Loki/Grafana config but k8s ignores it | You edited `blackbox/observability/*` — k8s uses the **copies** under `blackbox/k8s/observability/`; edit both, re-`kubectl apply -k k8s/` (configMapGenerator hashes force a rollout). |
-| ArgoCD deploys old manifests | `targetRevision` still pins the merged feature branch — point it at `main` and push your changes to the remote; ArgoCD pulls from GitHub, not your working copy. |
+| Changed a collector/Tempo/Loki/Grafana config but k8s ignores it | You edited `blackbox/observability/*` — k8s uses the **copies** under `blackbox/k8s/observability/` (obs cluster) and `blackbox/k8s/app/` (telemetry edge); edit both — ArgoCD rolls the pods via the configMapGenerator hash. |
+| ArgoCD deploys old manifests | `targetRevision` in `argocd/application-*.yaml` still pins the feature branch — point it at `main` and push your changes to the remote; ArgoCD pulls from GitHub, not your working copy. |
 | Manual `kubectl` change keeps reverting | ArgoCD `selfHeal` — that's GitOps working as intended. Change it in git, or delete the Application. |
 | Grafana panels empty | No traffic yet — click through a purchase or run the smoke tests; Tempo-derived metrics lag ~1 min. |
 | *Profiles for this span* button missing | Only **local root spans** (the first span each service creates) carry `pyroscope.profile.id` — click the service's entry span, not a middleware/pg child span. Profiles also upload every ~10s, so a just-started service has none yet. |

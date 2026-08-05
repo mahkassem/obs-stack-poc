@@ -51,7 +51,7 @@ Only three variables in [.env.example](../blackbox/.env.example):
 (`DATABASE_URL`, `REDIS_URL`, the `OTEL_*` set) is injected by compose (see
 the `x-otel` anchor at the top of
 [docker-compose.yml](../blackbox/docker-compose.yml)) or by the
-[k8s kustomize patch](../blackbox/k8s/kustomization.yaml). Services carry
+[k8s kustomize patch](../blackbox/k8s/app/kustomization.yaml). Services carry
 localhost defaults for every var, so they boot standalone too.
 
 ## Tests
@@ -107,10 +107,10 @@ breaks — same style, no frameworks.
 4. **Gateway route** if browser-facing: add an entry to the `routes` table in
    [api-gateway/src/index.ts](../blackbox/services/api-gateway/src/index.ts).
 5. **k8s**: add a Deployment/Service manifest and list it in
-   [kustomization.yaml](../blackbox/k8s/kustomization.yaml) — the existing
+   [k8s/app/kustomization.yaml](../blackbox/k8s/app/kustomization.yaml) — the existing
    patches auto-inject resource requests and OTel env (service name comes from
    the `app` label, so label it correctly). Add it to
-   [hpa.yaml](../blackbox/k8s/hpa.yaml) if it should autoscale.
+   [hpa.yaml](../blackbox/k8s/app/hpa.yaml) if it should autoscale.
 6. If it publishes events or calls other services on commit, use the outbox:
    `startOutbox()` + `withOutboxTx()` + `workOutbox()` from
    [\_shared/outbox.ts](../blackbox/services/_shared/outbox.ts) (add

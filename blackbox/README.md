@@ -79,13 +79,22 @@ cd services/payment-service && npx tsx test.mts   # payment -> order status flip
   “Order traceability” — search an order/user/trace id and drill from the
   lifecycle events to the trace waterfall, logs, DB rows, and flame graphs.
 
-The same stack runs on Kubernetes (`k8s/observability/`, applied by
-`kubectl apply -k k8s/`): plain manifests for the collector, Tempo, Loki,
-Promtail (DaemonSet), Prometheus (also scrapes kubelet cAdvisor for pod
-CPU/mem), Pyroscope, kube-state-metrics (HPA/replica state), the DB/redis
-exporters and Grafana. The node services get their OTel env from one kustomize patch
-(`OTEL_SERVICE_NAME` = the pod's `app` label). Grafana: **http://grafana.localhost**,
-Prometheus: **http://prometheus.localhost** via the ingress.
+The same stack runs on Kubernetes, split across **two clusters** so
+observability can be operated separately from the app
+([topology](../docs/architecture.md#two-cluster-topology)):
+
+- `k8s/app/` → cluster `blackbox-app`: the app, DBs, and the telemetry edge —
+  otel-collector, a Prometheus **agent** that remote-writes everything (incl.
+  kubelet cAdvisor + kube-state-metrics) to the obs cluster, Promtail
+  (DaemonSet), and the DB/redis exporters.
+- `k8s/observability/` → cluster `blackbox-obs`: Tempo, Loki, Prometheus,
+  Pyroscope, Grafana. All telemetry is *pushed* here over fixed NodePorts on
+  the shared kind docker network.
+
+The node services get their OTel env from one kustomize patch
+(`OTEL_SERVICE_NAME` = the pod's `app` label).
+Grafana: **http://grafana.localhost:8080**,
+Prometheus: **http://prometheus.localhost:8080** (obs-cluster ingress).
 `ponytail:` obs storage is emptyDir (nothing survives pod restarts) and the
 tempo/loki/datasource configs are copies of `observability/*` — kustomize can't
 load files outside its root; keep them in sync.
@@ -93,45 +102,41 @@ load files outside its root; keep them in sync.
 > Behind a TLS-intercepting proxy? Drop its CA bundle at `blackbox/extra-ca.crt`
 > (gitignored) — every Dockerfile picks it up for `npm install` if present.
 
-## Run it — Kubernetes (kind)
+## Run it — Kubernetes (two kind clusters + ArgoCD)
 
 ```sh
+# 1. two clusters: blackbox-app (host 80/443) + blackbox-obs (host 8080/8443)
 cd blackbox/terraform/kind
-terraform init && terraform apply        # or: kind create cluster --name blackbox --config kind-config.yaml
-kubectl config use-context kind-blackbox
+kind create cluster --name blackbox-app --config kind-app.yaml
+kind create cluster --name blackbox-obs --config kind-obs.yaml
+# (terraform init && terraform apply defines the same pair; the tehcyx provider
+#  can hang on some Docker Desktop setups — the kind CLI is the reliable path)
 
-# nginx ingress controller for kind
-kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
-kubectl wait -n ingress-nginx --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=120s
-
-# metrics-server (the HPAs need it; --kubelet-insecure-tls for kind's self-signed kubelets)
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
-kubectl -n kube-system patch deployment metrics-server --type json \
-  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
-
-# build + load the 7 images
-cd ../..
+# 2. build + load the 7 images into the app cluster
+cd ..
 docker compose build
 for svc in api-gateway auth-service product-service order-service payment-service realtime-service frontend; do
-  docker tag blackbox-$svc blackbox/$svc:latest
-  kind load docker-image blackbox/$svc:latest --name blackbox
+  docker tag "blackbox-${svc}" "blackbox/${svc}:latest"
+  kind load docker-image "blackbox/${svc}:latest" --name blackbox-app
 done
 
-kubectl apply -k k8s/
-kubectl -n blackbox get pods -w    # wait for Ready, then open http://localhost
+# 3. ingress + metrics-server + cross-cluster DNS + ArgoCD + both Applications
+./scripts/setup-clusters.sh
 ```
 
-## ArgoCD (GitOps)
+[scripts/setup-clusters.sh](scripts/setup-clusters.sh) is idempotent: it
+installs ingress-nginx on both clusters and metrics-server on the app cluster,
+pins each cluster's CoreDNS to resolve the peer's node name, installs ArgoCD
+on the obs cluster, registers the app cluster declaratively, and applies
+`argocd/` — the `blackbox-app` Application syncs `k8s/app/` to the app
+cluster and `blackbox-obs` syncs `k8s/observability/` to the obs cluster
+(prune + self-heal on). Then:
 
-```sh
-kubectl create namespace argocd
-kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
-# point argocd/application.yaml repoURL at this repo's remote, then:
-kubectl apply -f argocd/
-```
+- App: **http://localhost** · Grafana: **http://grafana.localhost:8080**
+- ArgoCD UI: `kubectl --context kind-blackbox-obs -n argocd port-forward svc/argocd-server 8081:443`
 
-The `Application` auto-syncs `blackbox/k8s/` into the `blackbox` namespace
-(prune + self-heal on).
+Note: the Applications pull from GitHub (`repoURL`/`targetRevision`), not your
+working copy — push your branch and point `targetRevision` at it (or `main`).
 
 ## Terraform — AWS EKS (skeleton)
 
@@ -146,9 +151,11 @@ services/_shared/auth.ts   dependency-free JWT (HS256) sign/verify + middleware,
 services/<name>/           package.json, tsconfig.json, src/, Dockerfile (+ schema.sql for DB owners)
 frontend/                  Vite + React + TS, served by nginx (proxies /api and /socket.io)
 docker-compose.yml         4 Postgres + Redis + 6 services + frontend
-k8s/                       namespace, secrets, StatefulSets, Deployments, ingress (kustomize)
-terraform/kind/            local cluster   terraform/eks/  AWS skeleton
-argocd/                    AppProject + auto-sync Application
+k8s/app/                   cluster 1: app, DBs, telemetry edge (kustomize root)
+k8s/observability/         cluster 2: Grafana/Prometheus/Loki/Tempo/Pyroscope (kustomize root)
+scripts/setup-clusters.sh  ingress + DNS + ArgoCD wiring for the two kind clusters
+terraform/kind/            two local clusters   terraform/eks/  AWS skeleton
+argocd/                    AppProject + one auto-sync Application per cluster
 ```
 
 ## Deliberate shortcuts (`ponytail:`)
