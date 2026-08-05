@@ -1,0 +1,70 @@
+# Prometheus agent: the app cluster's metrics edge. Scrape configs in
+# prom-agent-config.yaml (configMapGenerator), everything remote-written to
+# the obs cluster. RBAC is the same read-only set the single-cluster
+# Prometheus used for the cadvisor node scrape.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prom-agent
+  namespace: blackbox
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: blackbox-prom-agent
+rules:
+  - apiGroups: [""]
+    resources: [nodes, nodes/metrics, nodes/proxy, services, endpoints, pods]
+    verbs: [get, list, watch]
+  - nonResourceURLs: ["/metrics", "/metrics/cadvisor"]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: blackbox-prom-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: blackbox-prom-agent
+subjects:
+  - kind: ServiceAccount
+    name: prom-agent
+    namespace: blackbox
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prom-agent
+  namespace: blackbox
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prom-agent
+  template:
+    metadata:
+      labels:
+        app: prom-agent
+    spec:
+      serviceAccountName: prom-agent
+      containers:
+        - name: prom-agent
+          image: prom/prometheus:v2.55.1
+          args:
+            - --config.file=/etc/prometheus/prom-agent-config.yaml
+            - --enable-feature=agent
+            - --enable-feature=exemplar-storage
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+            - name: data
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: prom-agent-config
+        - name: data
+          emptyDir: {} # ponytail: WAL only in agent mode; fine to lose on restart

@@ -11,8 +11,9 @@ processors:
   batch:
 
 exporters:
+  # Tempo lives on the obs cluster — OTLP/http via its NodePort.
   otlphttp/tempo:
-    endpoint: http://tempo:4318
+    endpoint: http://blackbox-obs-control-plane:30318
   prometheus:
     endpoint: 0.0.0.0:8889
     resource_to_telemetry_conversion:

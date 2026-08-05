@@ -1,0 +1,43 @@
+# Cluster 2 (kind-blackbox-obs): the observability backends. Telemetry is
+# pushed here by the app cluster (otel-collector -> tempo, prom-agent ->
+# prometheus remote-write, promtail -> loki, services -> pyroscope) through
+# the NodePorts in external-services.yaml. Grafana dials back into the app
+# cluster for the direct Postgres/Redis datasources.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - secrets.yaml
+  - tempo.yaml
+  - loki.yaml
+  - prometheus.yaml
+  - pyroscope.yaml
+  - grafana.yaml
+  - external-services.yaml
+
+# Config files for the observability pods. tempo/loki/datasources/tracing.json
+# are copies of ../../observability/* (kustomize can't reference outside its
+# root — ponytail: two copies beat a custom build step; keep them in sync).
+configMapGenerator:
+  - name: tempo-config
+    namespace: blackbox
+    files: [tempo-config.yaml]
+  - name: loki-config
+    namespace: blackbox
+    files: [loki-config.yaml]
+  - name: prometheus-config
+    namespace: blackbox
+    files: [prometheus-config.yaml]
+  - name: grafana-datasources
+    namespace: blackbox
+    files: [grafana-datasources.yaml]
+  - name: grafana-dashboard-provider
+    namespace: blackbox
+    files: [grafana-dashboard-provider.yaml]
+  - name: grafana-dashboards
+    namespace: blackbox
+    files:
+      - dashboards/infra-health.json
+      - dashboards/outbox-health.json
+      - dashboards/tracing.json
+      - dashboards/order-traceability.json

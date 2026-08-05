@@ -1,0 +1,22 @@
+# App cluster: services, DBs, and the telemetry edge (k8s/app).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: blackbox-app
+  namespace: argocd
+spec:
+  project: blackbox
+  source:
+    repoURL: https://github.com/mahkassem/obs-stack-poc.git
+    # ponytail: pinned to the feature branch for the POC; move to main on merge.
+    targetRevision: claude/multi-cluster-k8s-observability-790e13
+    path: blackbox/k8s/app
+  destination:
+    server: https://blackbox-app-control-plane:6443
+    namespace: blackbox
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

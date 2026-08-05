@@ -1,0 +1,18 @@
+# Standalone equivalent of the Terraform kind_config for the obs cluster:
+# `kind create cluster --name blackbox-obs --config kind-obs.yaml`.
+# Ingress on host 8080/8443 (the app cluster owns 80/443).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+    extraPortMappings:
+      - containerPort: 80
+        hostPort: 8080
+      - containerPort: 443
+        hostPort: 8443

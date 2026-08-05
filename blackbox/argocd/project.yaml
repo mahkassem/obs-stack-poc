@@ -4,16 +4,20 @@ metadata:
   name: blackbox
   namespace: argocd
 spec:
-  description: Blackbox e-commerce POC
+  description: Blackbox e-commerce POC (app cluster + obs cluster)
   sourceRepos:
     - "*" # ponytail: pin to the real repo URL once it has a remote
   destinations:
+    # ArgoCD runs on the obs cluster; in-cluster = obs.
     - namespace: blackbox
       server: https://kubernetes.default.svc
+    # App cluster, registered by scripts/setup-clusters.sh (kind internal API endpoint).
+    - namespace: blackbox
+      server: https://blackbox-app-control-plane:6443
   clusterResourceWhitelist:
     - group: ""
       kind: Namespace
-    # observability RBAC (promtail/prometheus/kube-state-metrics)
+    # app-cluster telemetry RBAC (promtail/prom-agent/kube-state-metrics)
     - group: rbac.authorization.k8s.io
       kind: ClusterRole
     - group: rbac.authorization.k8s.io

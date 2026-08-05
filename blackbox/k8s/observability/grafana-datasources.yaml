@@ -1,4 +1,7 @@
 # All datasources provisioned with fixed uids so dashboards can reference them.
+# Postgres/Redis live on the app cluster - reached via its NodePorts
+# (blackbox-app-control-plane resolves via the CoreDNS hosts entry the setup
+# script adds on this cluster).
 # $POSTGRES_PASSWORD is interpolated by Grafana from the container environment.
 apiVersion: 1
 
@@ -73,13 +76,13 @@ datasources:
     uid: redis
     type: redis-datasource
     access: proxy
-    url: redis://redis:6379
+    url: redis://blackbox-app-control-plane:30379
 
   - name: Auth DB
     uid: auth-db
     type: grafana-postgresql-datasource
     access: proxy
-    url: auth-db:5432
+    url: blackbox-app-control-plane:30432
     user: auth
     secureJsonData:
       password: $POSTGRES_PASSWORD
@@ -91,7 +94,7 @@ datasources:
     uid: product-db
     type: grafana-postgresql-datasource
     access: proxy
-    url: product-db:5432
+    url: blackbox-app-control-plane:30433
     user: product
     secureJsonData:
       password: $POSTGRES_PASSWORD
@@ -103,7 +106,7 @@ datasources:
     uid: order-db
     type: grafana-postgresql-datasource
     access: proxy
-    url: order-db:5432
+    url: blackbox-app-control-plane:30434
     user: order_user
     secureJsonData:
       password: $POSTGRES_PASSWORD
@@ -115,7 +118,7 @@ datasources:
     uid: payment-db
     type: grafana-postgresql-datasource
     access: proxy
-    url: payment-db:5432
+    url: blackbox-app-control-plane:30435
     user: payment
     secureJsonData:
       password: $POSTGRES_PASSWORD

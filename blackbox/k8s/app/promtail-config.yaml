@@ -8,7 +8,8 @@ positions:
   filename: /tmp/positions.yaml
 
 clients:
-  - url: http://loki.blackbox.svc:3100/loki/api/v1/push
+  # Loki lives on the obs cluster — push via its NodePort.
+  - url: http://blackbox-obs-control-plane:30310/loki/api/v1/push
 
 scrape_configs:
   - job_name: pods

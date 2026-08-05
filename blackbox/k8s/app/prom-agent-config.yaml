@@ -1,0 +1,52 @@
+# Prometheus in agent mode on the app cluster: scrapes everything local
+# (collector, exporters, KSM, cadvisor) and remote-writes it to the obs
+# cluster's Prometheus. These jobs used to live in the single-cluster
+# prometheus-config.yaml — labels are unchanged so the dashboards still work.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  # OTel metrics from every node service, re-exported by the collector.
+  - job_name: services
+    static_configs:
+      - targets: ["otel-collector:8889"]
+
+  - job_name: otel-collector
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
+  # Per-container CPU/mem from the kubelet's built-in cAdvisor.
+  - job_name: kubelet-cadvisor
+    kubernetes_sd_configs:
+      - role: node
+    scheme: https
+    metrics_path: /metrics/cadvisor
+    tls_config:
+      insecure_skip_verify: true # kubelet serving cert is self-signed on kind
+    authorization:
+      credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+
+  # Deployment/HPA replica state — the scaling observability signals.
+  - job_name: kube-state-metrics
+    static_configs:
+      - targets: ["kube-state-metrics:8080"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["auth-db-exporter:9187"]
+        labels: { db: auth_db }
+      - targets: ["product-db-exporter:9187"]
+        labels: { db: product_db }
+      - targets: ["order-db-exporter:9187"]
+        labels: { db: order_db }
+      - targets: ["payment-db-exporter:9187"]
+        labels: { db: payment_db }
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+remote_write:
+  # Obs cluster Prometheus (--web.enable-remote-write-receiver) via NodePort.
+  - url: http://blackbox-obs-control-plane:30990/api/v1/write
+    send_exemplars: true
