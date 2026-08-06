@@ -37,6 +37,11 @@ scrape_configs:
     static_configs:
       - targets: ["redis-exporter:9121"]
 
+  # The edge. Everything else here observes a service; this observes the door.
+  - job_name: nginx
+    static_configs:
+      - targets: ["nginx-exporter:9113"]
+
   - job_name: tempo
     static_configs:
       - targets: ["tempo:3200"]

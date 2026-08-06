@@ -52,6 +52,8 @@ spec:
               value: redis://redis:6379
             - name: ORDER_URL
               value: http://order-service:4003
+            - name: PSP_URL
+              value: http://psp-mock:4006
           ports:
             - containerPort: 4004
           readinessProbe:

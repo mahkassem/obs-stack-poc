@@ -170,7 +170,19 @@ action with screenshots from a real run.)
 The `observability` middleware in `_shared/otel.ts` emits exactly one JSON
 line per request — `msg`, `method`, `path`, `status`, `duration_ms`,
 `trace_id`, `span_id`, `user_id`, `order_id` — and skips `/healthz` so probes
-don't drown the signal. Errors and failed jobs get a `msg: "error"` /
+don't drown the signal.
+
+**The edge logs the same way.** nginx
+([nginx.conf](../blackbox/frontend/nginx.conf)) emits one JSON line per
+request with the same `msg: "http_request"` shape, plus the fields only the
+proxy knows: `upstream_addr`, `upstream_status`, `upstream_connect_s`,
+`bytes_sent`. It recovers `trace_id` from the browser's own `traceparent`
+header via an nginx `map`, so an edge line links to Tempo through the same
+derived field the services use — no datasource change. This matters because a
+request rejected *by nginx* (a 502 on connect) never reaches a service and so
+appears in no service log; before this, such failures were invisible. `$uri`
+is logged rather than `$request_uri` to keep query strings — and any tokens in
+them — out of the logs. Errors and failed jobs get a `msg: "error"` /
 `msg: "job_failed"` line with `trace_id` via `recordError()`. Promtail ships
 all container stdout to Loki; Grafana derived fields turn `trace_id` into a
 click-through to Tempo.
@@ -186,7 +198,17 @@ click-through to Tempo.
   `--web.enable-remote-write-receiver` and exemplar storage) — that's what
   powers Grafana's service graph.
 - Prometheus also scrapes node-exporter, redis-exporter, one postgres-exporter
-  per DB, and (k8s only) kubelet cAdvisor + kube-state-metrics.
+  per DB, nginx-exporter (the edge, via nginx's `stub_status` on an
+  internal-only port 8081), and (k8s only) kubelet cAdvisor +
+  kube-state-metrics. The edge signal worth alerting on is
+  `nginx_connections_active` / `_waiting`: idle is ~2, and under a real
+  port-exhaustion failure they hit 616/601 while the request rate was still
+  climbing — they move *before* users see 502s. Note that
+  `nginx_connections_accepted` vs `_handled` does **not** catch that failure:
+  those count *inbound* connection acceptance, and outbound (upstream) port
+  exhaustion leaves them identical. The diagnosis comes from the logs instead —
+  a 502 with `upstream_connect_s` of `-` means nginx never connected, so the
+  request reached no service and appears in no service log.
 - The outbox emits the repo's first hand-written app metrics via the OTel
   metrics API (`_shared/otel.ts`): `outbox_jobs_total{queue,result}` and
   `outbox_queue_depth{queue,state}` (fed from pg-boss's `monitor-states`).

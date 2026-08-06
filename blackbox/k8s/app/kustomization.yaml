@@ -17,6 +17,7 @@ resources:
   - product-service.yaml
   - order-service.yaml
   - payment-service.yaml
+  - psp-mock.yaml
   - realtime-service.yaml
   - api-gateway.yaml
   - frontend.yaml
@@ -59,7 +60,7 @@ patches:
   # configured by env, OTLP to the collector. Service name = the `app` label.
   - target:
       kind: Deployment
-      name: auth-service|product-service|order-service|payment-service|realtime-service|api-gateway
+      name: auth-service|product-service|order-service|payment-service|psp-mock|realtime-service|api-gateway
     patch: |-
       - op: add
         path: /spec/template/spec/containers/0/env/-

@@ -18,6 +18,7 @@ export default function App() {
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [events, setEvents] = useState<LiveEvent[]>([]);
+  const [paying, setPaying] = useState<Set<number>>(new Set());
   const socketRef = useRef<Socket | null>(null);
 
   const loadOrders = useCallback(async (tok: string) => {
@@ -84,13 +85,25 @@ export default function App() {
     }
   }
 
+  // Guard against a double-clicked Pay button. Without it each click is its own
+  // payment attempt, and the backend used to turn that into a second capture at
+  // the gateway. The backend now rejects the duplicate too — this just avoids
+  // making the request at all, and stops the button lying about being clickable.
   async function pay(orderId: number) {
+    if (paying.has(orderId)) return;
+    setPaying((prev) => new Set(prev).add(orderId));
     setError(null);
     try {
       await api("/payments", { method: "POST", body: { orderId }, token });
       if (token) await loadOrders(token);
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setPaying((prev) => {
+        const next = new Set(prev);
+        next.delete(orderId);
+        return next;
+      });
     }
   }
 
@@ -165,7 +178,9 @@ export default function App() {
                   </td>
                   <td>
                     {o.status === "pending" && (
-                      <button onClick={() => pay(o.id)}>Pay</button>
+                      <button onClick={() => pay(o.id)} disabled={paying.has(o.id)}>
+                        {paying.has(o.id) ? "Paying…" : "Pay"}
+                      </button>
                     )}
                   </td>
                 </tr>

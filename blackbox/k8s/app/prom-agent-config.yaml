@@ -46,6 +46,11 @@ scrape_configs:
     static_configs:
       - targets: ["redis-exporter:9121"]
 
+  # The edge. Everything else here observes a service; this observes the door.
+  - job_name: nginx
+    static_configs:
+      - targets: ["nginx-exporter:9113"]
+
 remote_write:
   # Obs cluster Prometheus (--web.enable-remote-write-receiver) via NodePort.
   - url: http://blackbox-obs-control-plane:30990/api/v1/write

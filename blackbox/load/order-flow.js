@@ -19,6 +19,10 @@ const VUS = Number(__ENV.VUS || 20);
 // regardless of how slow responses get (each flow is ~5-7 HTTP requests:
 // order + payment + settlement polls). RATE=20 ≈ 100+ req/s.
 const RATE = Number(__ENV.RATE || 0);
+// Sustain time for the open model (load/run.sh passes this through).
+// NOT named K6_DURATION: k6 treats every K6_* env var as a CLI option, and
+// K6_DURATION silently switches k6 to simple 1-VU mode, ignoring scenarios.
+const DURATION = __ENV.FLOW_DURATION || "3m";
 
 const settlement = new Trend("order_settlement_ms", true);
 const settled = new Counter("orders_settled");
@@ -32,7 +36,7 @@ export const options = {
           executor: "constant-arrival-rate",
           rate: RATE,
           timeUnit: "1s",
-          duration: "3m",
+          duration: DURATION,
           preAllocatedVUs: RATE * 10, // flows overlap while settlement polls
           maxVUs: RATE * 20,
         }

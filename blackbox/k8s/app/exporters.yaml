@@ -156,3 +156,34 @@ spec:
             - name: REDIS_ADDR
               value: redis://redis:6379
           ports: [{ containerPort: 9121 }]
+---
+# Edge metrics from nginx's stub_status, mirroring docker-compose. `accepted` vs
+# `handled` diverging is the saturation signal that leads the 502s an overloaded
+# edge starts serving.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx-exporter
+  namespace: blackbox
+spec:
+  selector: { app: nginx-exporter }
+  ports: [{ port: 9113 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-exporter
+  namespace: blackbox
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: nginx-exporter }
+  template:
+    metadata:
+      labels: { app: nginx-exporter }
+    spec:
+      containers:
+        - name: exporter
+          image: nginx/nginx-prometheus-exporter:1.3.0
+          args: ["--nginx.scrape-uri=http://frontend:8081/stub_status"]
+          ports: [{ containerPort: 9113 }]

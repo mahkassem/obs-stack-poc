@@ -3,3 +3,7 @@ dist/
 .env
 # optional TLS-intercepting-proxy CA dropped in by dev environments; never commit
 extra-ca.crt
+# load test output
+load/results/
+# services install fresh in Docker; no lockfile convention in this repo
+package-lock.json

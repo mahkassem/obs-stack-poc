@@ -1,0 +1,60 @@
+# Stand-in for a third-party payment gateway (Tap, Stripe, ...).
+#
+# Deliberately has NO HorizontalPodAutoscaler: you do not get to autoscale
+# somebody else's gateway. A fixed replica count makes it behave like what it
+# is — an external dependency with capacity you do not control — which is
+# exactly the bottleneck worth practising against.
+apiVersion: v1
+kind: Service
+metadata:
+  name: psp-mock
+  namespace: blackbox
+spec:
+  selector:
+    app: psp-mock
+  ports:
+    - port: 4006
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: psp-mock
+  namespace: blackbox
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: psp-mock
+  template:
+    metadata:
+      labels:
+        app: psp-mock
+    spec:
+      containers:
+        - name: psp-mock
+          image: blackbox/psp-mock:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "4006"
+            # Tune the vendor's behaviour without a rebuild — useful for
+            # "what if the gateway degrades?" drills.
+            - name: PSP_LATENCY_MEDIAN_MS
+              value: "180"
+            - name: PSP_LATENCY_SIGMA
+              value: "0.9"
+            - name: PSP_STALL_PCT
+              value: "4"
+            - name: PSP_ERROR_PCT
+              value: "2"
+            - name: PSP_TIMEOUT_PCT
+              value: "1"
+            - name: PSP_DECLINE_PCT
+              value: "0.5"
+          ports:
+            - containerPort: 4006
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 4006
+            periodSeconds: 5
