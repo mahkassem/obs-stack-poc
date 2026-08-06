@@ -49,6 +49,19 @@ app.post(
 
     // ponytail: no upfront order validation — the worker discovers 404s.
     const payment = await withOutboxTx(pool, boss, async (client, enqueue) => {
+      // Refuse a second payment for an order already being (or already) paid.
+      // Without this, a double-clicked Pay button is two payment rows, two
+      // jobs, and two captures at the gateway. Observed in a real run: order
+      // 142644 charged 8900 twice, seven seconds apart.
+      // FOR UPDATE so two concurrent requests cannot both pass the check.
+      const existing = await client.query(
+        `SELECT id, status FROM payments
+         WHERE order_id = $1 AND user_id = $2 AND status <> 'failed'
+         ORDER BY id LIMIT 1 FOR UPDATE`,
+        [orderId, user.id]
+      );
+      if (existing.rows[0]) return { conflict: existing.rows[0] };
+
       const { rows } = await client.query(
         `INSERT INTO payments (order_id, user_id, amount_cents, status)
          VALUES ($1, $2, 0, 'pending') RETURNING *`,
@@ -62,6 +75,13 @@ app.post(
       });
       return rows[0];
     });
+    // 409 rather than a silent second 202: the caller asked us to pay an order
+    // that is already being paid, and should be told so instead of assuming a
+    // second charge is on its way.
+    if ((payment as { conflict?: unknown }).conflict) {
+      const c = (payment as { conflict: { id: number; status: string } }).conflict;
+      return res.status(409).json({ error: "payment already exists for this order", payment: c });
+    }
     return res.status(202).json(payment);
   })
 );
@@ -124,9 +144,14 @@ initDb().then(async () => {
     // 2. Charge the third-party gateway. A timeout here is essential: without
     //    one, a silent vendor holds this worker slot open indefinitely and the
     //    job neither succeeds nor fails — it just stops existing in practice.
+    // The idempotency key is scoped to the ORDER, not to this job. A job id
+    // only protects against retries of the same job; two separate payment
+    // attempts for one order are two jobs with two keys, and the gateway would
+    // happily capture twice. Keyed on the order, "pay order N" can only ever
+    // produce one charge, however many times anything asks for it.
     const charge = await fetch(`${PSP_URL}/v1/charges`, {
       method: "POST",
-      headers: { "content-type": "application/json", "idempotency-key": job.id },
+      headers: { "content-type": "application/json", "idempotency-key": `order-${orderId}` },
       body: JSON.stringify({ amount_cents: order.amount_cents, currency: PSP_CURRENCY }),
       signal: AbortSignal.timeout(PSP_TIMEOUT_MS),
     });

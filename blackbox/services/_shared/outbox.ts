@@ -60,6 +60,7 @@ export interface Boss {
   createQueue(name: string, options?: object): Promise<void>;
   send(name: string, data: object, options: { db: { executeSql(text: string, values: unknown[]): Promise<unknown> } }): Promise<string | null>;
   work(name: string, options: object, handler: (jobs: Job[]) => Promise<void>): Promise<string>;
+  fail(name: string, id: string, data?: object): Promise<void>;
   on(event: string, handler: (arg: never) => void): unknown;
 }
 const PgBoss = require("pg-boss") as new (options: object) => Boss;
@@ -119,15 +120,23 @@ export async function withOutboxTx<T>(
 }
 
 // work() wrapper: resumes the producer's trace and counts completed/failed.
-// A throw fails the job, which pg-boss retries and eventually dead-letters.
 // Batch + sub-second polling: the defaults (batchSize 1, ~2s poll) cap each
-// worker at ~0.5 jobs/s, which a 20-VU load test overwhelmed. pg-boss settles
-// batch outcomes together, so one bad job retries its whole batch — safe here
-// because consumers dedupe (inbox) and replays are idempotent, the
-// at-least-once contract this design already assumes.
+// worker at ~0.5 jobs/s, which a 20-VU load test overwhelmed.
+//
+// Failures are settled PER JOB, never by throwing. Throwing out of a batch
+// handler makes pg-boss fail every job it fetched (manager.js: `catch` →
+// `this.fail(name, jobIds, err)`), so one bad job burns a retry for the 24
+// beside it. That is not merely wasteful — it dead-letters work that
+// succeeded. Measured with a 2% dependency error rate and batchSize 25:
+// 1-(0.98^25) = 40% of batches failed, and 29 jobs reached the dead-letter
+// queue whose payments had all completed successfully. A dead letter has to
+// mean "this job failed", or the DLQ is noise nobody can act on.
+//
+// Settling individually is safe because pg-boss's blanket completion is
+// scoped to still-active jobs (`completeJobs`: `AND state = 'active'`), so a
+// job we already failed here is skipped by the complete() that follows.
 export function workOutbox(boss: Boss, queue: string, handler: (job: Job) => Promise<void>): void {
   void boss.work(queue, { batchSize: 25, pollingIntervalSeconds: 0.5 }, async (jobs) => {
-    const failures: unknown[] = [];
     await Promise.all(
       jobs.map((job) =>
         continueEventAsync(queue, (job.data.otel as Record<string, unknown>) ?? {}, async () => {
@@ -137,11 +146,14 @@ export function workOutbox(boss: Boss, queue: string, handler: (job: Job) => Pro
           } catch (err) {
             jobsProcessed.add(1, { queue, result: "failed" });
             recordError(err, { msg: "job_failed", queue, job_id: job.id }); // inside the span → trace_id on the line
-            failures.push(err);
+            // Fail just this job: pg-boss applies its retry/backoff/dead-letter
+            // policy to it alone, and its batch-mates still complete.
+            await boss.fail(queue, job.id, err as object).catch((failErr) =>
+              recordError(failErr, { msg: "job_fail_settle_failed", queue, job_id: job.id })
+            );
           }
         })
       )
     );
-    if (failures.length > 0) throw failures[0];
   });
 }
