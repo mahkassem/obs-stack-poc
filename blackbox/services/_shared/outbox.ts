@@ -26,6 +26,10 @@ const { metrics } = require("@opentelemetry/api") as {
       createObservableGauge(name: string): {
         addCallback(cb: (r: { observe(value: number, attrs?: Record<string, string>): void }) => void): void;
       };
+      createHistogram(
+        name: string,
+        options?: { description?: string; unit?: string; advice?: { explicitBucketBoundaries: number[] } }
+      ): { record(value: number, attrs?: Record<string, string>): void };
     };
   };
 };
@@ -55,6 +59,30 @@ meter.createObservableGauge("outbox.queue.depth").addCallback((r) => {
     }
   }
 });
+// Business metrics live here rather than in otel.ts for one unglamorous reason:
+// the global MeterProvider is registered above, and a meter obtained before that
+// registration is a no-op forever. Services import otel.ts before outbox.ts, so
+// anything created there would silently record nothing.
+export function createHistogram(
+  name: string,
+  description: string,
+  unit: string,
+  buckets: number[]
+): { record(value: number, attrs?: Record<string, string>): void } {
+  return meter.createHistogram(name, {
+    description,
+    unit,
+    advice: { explicitBucketBoundaries: buckets },
+  });
+}
+
+// Buckets for a latency that is normally sub-second but degrades to tens of
+// seconds under load. The OTel defaults stop at 10s, which is exactly where
+// this metric gets interesting — measured settlement has ranged 250ms to 22s.
+export const SETTLEMENT_BUCKETS_MS = [
+  50, 100, 250, 500, 1000, 2500, 5000, 10000, 15000, 30000, 60000,
+];
+
 export interface Boss {
   start(): Promise<unknown>;
   createQueue(name: string, options?: object): Promise<void>;
