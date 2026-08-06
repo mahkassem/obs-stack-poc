@@ -1,0 +1,172 @@
+{
+  "uid": "blackbox-dlq-all",
+  "title": "Blackbox / Dead letters — all",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-24h", "to": "now" },
+  "timezone": "browser",
+  "editable": true,
+  "panels": [
+    {
+      "type": "text",
+      "gridPos": { "h": 3, "w": 24, "x": 0, "y": 0 },
+      "options": {
+        "mode": "markdown",
+        "content": "Every job that exhausted its retries, read straight from each service's own `pgboss.job` table — **not** from the `outbox_queue_depth` gauge, which latches on a stale value after a queue drains. Counts here are ground truth.\n\nClick a row's **job id** to open that dead letter's own page: its payload, the recorded error, the full trace, and every log line from the request that produced it."
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Dead letters — payment_db",
+      "description": "Ground truth from the table, not the metric.",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 3 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "payment-db" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(*) AS \"dead letters\" FROM pgboss.job WHERE name LIKE '%-dlq'",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Dead letters — order_db",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 3 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "order-db" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(*) AS \"dead letters\" FROM pgboss.job WHERE name LIKE '%-dlq'",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Job failures /s by queue — what precedes a dead letter",
+      "description": "A job only dead-letters after exhausting retries, so this rises first. If it is non-zero and the dead-letter count is still flat, you have a window to act before anything is given up on.",
+      "gridPos": { "h": 5, "w": 12, "x": 12, "y": 3 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum by (service_name, queue) (rate(outbox_jobs_total{result=\"failed\"}[5m]))",
+          "legendFormat": "{{service_name}} / {{queue}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Dead letters in payment_db — click a job id",
+      "description": "order-mark-paid-dlq and publish-event-dlq. trace_id is lifted out of the job's own payload (data.otel.traceparent), which is how a dead letter can still be tied back to the request that created it.",
+      "gridPos": { "h": 11, "w": 24, "x": 0, "y": 8 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "payment-db" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "job_id" },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open this dead letter",
+                    "url": "/d/blackbox-dlq-one/blackbox-dead-letter-one-job?var-job_id=${__data.fields.job_id}&var-trace_id=${__data.fields.trace_id}&var-order_id=${__data.fields.order_id}&var-db=payment-db&from=now-24h&to=now"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "trace_id" },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open trace in Explore",
+                    "url": "/explore?left={\"datasource\":\"tempo\",\"queries\":[{\"refId\":\"A\",\"queryType\":\"traceql\",\"query\":\"${__data.fields.trace_id}\"}],\"range\":{\"from\":\"now-24h\",\"to\":\"now\"}}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": { "cellHeight": "sm", "footer": { "show": false } },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT created_on AS \"time\", id AS job_id, name AS queue, data->>'orderId' AS order_id, data->>'paymentId' AS payment_id, substring(data->'otel'->>'traceparent' from 4 for 32) AS trace_id, substring(output->>'stack' from 'Error: [^\\n]*') AS error FROM pgboss.job WHERE name LIKE '%-dlq' ORDER BY created_on DESC LIMIT 500",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Dead letters in order_db — click a job id",
+      "description": "order-service owns publish-event-dlq. Separate panel because each service keeps pg-boss in its own database — there is no cross-database query to write.",
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 19 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "order-db" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "job_id" },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open this dead letter",
+                    "url": "/d/blackbox-dlq-one/blackbox-dead-letter-one-job?var-job_id=${__data.fields.job_id}&var-trace_id=${__data.fields.trace_id}&var-order_id=${__data.fields.order_id}&var-db=order-db&from=now-24h&to=now"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": { "cellHeight": "sm", "footer": { "show": false } },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT created_on AS \"time\", id AS job_id, name AS queue, data->>'type' AS event_type, data->'data'->'order'->>'id' AS order_id, substring(data->'otel'->>'traceparent' from 4 for 32) AS trace_id, substring(output->>'stack' from 'Error: [^\\n]*') AS error FROM pgboss.job WHERE name LIKE '%-dlq' ORDER BY created_on DESC LIMIT 500",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

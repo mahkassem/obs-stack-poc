@@ -9,9 +9,98 @@
   "editable": true,
   "panels": [
     {
+      "type": "row",
+      "title": "Settlement — did the purchase actually complete?",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Settlement latency: payment accepted → order paid",
+      "description": "The number a customer experiences. Read p95/p99, never the average. This can be catastrophic while HTTP latency and error rate look perfect — a measured run had an HTTP p95 of 8ms and a settlement p95 of 22s at the same moment. If you watch one panel in this stack, watch this one.",
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": { "fillOpacity": 5 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 2000 },
+              { "color": "red", "value": 5000 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(payment_settlement_duration_milliseconds_bucket[5m])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(payment_settlement_duration_milliseconds_bucket[5m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(payment_settlement_duration_milliseconds_bucket[5m])))",
+          "legendFormat": "p99",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Settlements completing /s",
+      "description": "Purchases reaching `paid` per second. Compare against your order rate: a gap between them means orders are being accepted faster than they are being fulfilled, which is the shape of a silent backlog.",
+      "gridPos": { "h": 9, "w": 6, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum(rate(payment_settlement_duration_milliseconds_count[5m]))",
+          "legendFormat": "settled/s",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Recent orders still unpaid",
+      "description": "Orders created in the last 5 minutes that have not reached `paid`. The histogram only records settlements that COMPLETE, so it cannot see purchases that never settle at all — this panel is what catches those. Scoped to 5 minutes deliberately: abandoned flows from old load tests would otherwise pin it high forever.",
+      "gridPos": { "h": 9, "w": 6, "x": 18, "y": 1 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "order-db" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 50 },
+              { "color": "red", "value": 500 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(*) AS \"unpaid\" FROM orders WHERE status = 'pending' AND created_at > now() - interval '5 minutes'",
+          "refId": "A"
+        }
+      ]
+    },
+    {
       "type": "timeseries",
       "title": "Queue depth by state",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 10 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
       "targets": [
@@ -25,7 +114,7 @@
     {
       "type": "timeseries",
       "title": "Job throughput (completed vs failed)",
-      "gridPos": { "h": 8, "w": 8, "x": 12, "y": 0 },
+      "gridPos": { "h": 8, "w": 8, "x": 12, "y": 10 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
       "targets": [
@@ -39,7 +128,7 @@
     {
       "type": "stat",
       "title": "Dead-letter queue size",
-      "gridPos": { "h": 8, "w": 4, "x": 20, "y": 0 },
+      "gridPos": { "h": 8, "w": 4, "x": 20, "y": 10 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": {
@@ -64,7 +153,7 @@
     {
       "type": "timeseries",
       "title": "Jobs waiting in retry",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 18 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "fieldConfig": {
         "defaults": { "unit": "short", "color": { "mode": "fixed", "fixedColor": "orange" } },
@@ -81,7 +170,7 @@
     {
       "type": "logs",
       "title": "Failed jobs (trace_id links to Tempo)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 18 },
       "datasource": { "type": "loki", "uid": "loki" },
       "options": {
         "showTime": true,

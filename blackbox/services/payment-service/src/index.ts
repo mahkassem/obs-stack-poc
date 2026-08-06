@@ -3,7 +3,15 @@ import express, { type Request, type Response } from "express";
 import Redis from "ioredis";
 import { authedUser, requireAuth } from "../../_shared/auth";
 import { eventContext, observability, recordError, tagOrder, tagSpan } from "../../_shared/otel";
-import { RETRIES, startOutbox, withOutboxTx, workOutbox, type Boss } from "../../_shared/outbox";
+import {
+  RETRIES,
+  SETTLEMENT_BUCKETS_MS,
+  createHistogram,
+  startOutbox,
+  withOutboxTx,
+  workOutbox,
+  type Boss,
+} from "../../_shared/outbox";
 import { initDb, pool } from "./db";
 
 const PORT = Number(process.env.PORT || 4004);
@@ -19,6 +27,16 @@ const ORDER_TIMEOUT_MS = Number(process.env.ORDER_TIMEOUT_MS || 5000);
 const redis = new Redis(process.env.REDIS_URL || "redis://localhost:6379");
 
 let boss: Boss;
+
+// The purchase's end-to-end latency: POST /payments accepted -> order `paid`.
+// This is the business outcome, not a transport measurement — an HTTP p95 of
+// 8ms and a settlement p95 of 22s have both been true of this system at once.
+const settlementMs = createHistogram(
+  "payment.settlement.duration",
+  "Time from payment accepted (202) to the order reaching paid",
+  "ms",
+  SETTLEMENT_BUCKETS_MS
+);
 
 const app = express();
 app.use(express.json());
@@ -177,10 +195,23 @@ initDb().then(async () => {
 
     // 4. Outbox again: payment result + payment.succeeded event, all-or-nothing.
     await withOutboxTx(pool, boss, async (client, enqueue) => {
-      await client.query(
-        "UPDATE payments SET status = 'succeeded', amount_cents = $1 WHERE id = $2",
+      // RETURNING the elapsed time computes it from `now() - created_at` inside
+      // Postgres, so both ends of the measurement come from one clock. Timing it
+      // in Node would subtract a timestamp written by the database from a
+      // timestamp read in a pod, and measure the skew between them too.
+      const settled = await client.query(
+        `UPDATE payments SET status = 'succeeded', amount_cents = $1 WHERE id = $2
+         RETURNING (EXTRACT(EPOCH FROM (now() - created_at)) * 1000)::bigint AS settle_ms`,
         [captured.amount_cents, paymentId]
       );
+      // The number a customer actually experiences: from "Pay accepted" to the
+      // order reading `paid`. Nothing else in the stack measured this — it
+      // existed only inside the k6 load script, so in production the failure
+      // mode it detects (API healthy, purchases silently not completing) was
+      // invisible. Only settlements that COMPLETE are recorded here; ones that
+      // never settle show up as a climbing oldest-pending-order age instead.
+      const ms = Number(settled.rows[0]?.settle_ms ?? 0);
+      if (ms > 0) settlementMs.record(ms);
       await enqueue("publish-event", {
         type: "payment.succeeded",
         userId,

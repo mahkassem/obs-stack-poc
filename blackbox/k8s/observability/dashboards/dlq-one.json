@@ -1,0 +1,132 @@
+{
+  "uid": "blackbox-dlq-one",
+  "title": "Blackbox / Dead letter — one job",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "",
+  "time": { "from": "now-24h", "to": "now" },
+  "timezone": "browser",
+  "editable": true,
+  "templating": {
+    "list": [
+      {
+        "name": "job_id",
+        "label": "job id",
+        "type": "textbox",
+        "query": "",
+        "current": { "text": "", "value": "" },
+        "options": []
+      },
+      {
+        "name": "trace_id",
+        "label": "trace id",
+        "type": "textbox",
+        "query": "",
+        "current": { "text": "", "value": "" },
+        "options": []
+      },
+      {
+        "name": "order_id",
+        "label": "order id",
+        "type": "textbox",
+        "query": "",
+        "current": { "text": "", "value": "" },
+        "options": []
+      },
+      {
+        "name": "db",
+        "label": "owning database",
+        "type": "custom",
+        "query": "payment-db,order-db",
+        "current": { "text": "payment-db", "value": "payment-db" },
+        "options": [
+          { "text": "payment-db", "value": "payment-db", "selected": true },
+          { "text": "order-db", "value": "order-db", "selected": false }
+        ]
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "text",
+      "gridPos": { "h": 3, "w": 24, "x": 0, "y": 0 },
+      "options": {
+        "mode": "markdown",
+        "content": "One dead letter, end to end. Arrive here by clicking a job id on **Dead letters — all**, which fills every variable for you.\n\nThe order below is the order to read it in: **what the job was** → **why it gave up** → **what actually happened** (trace, then logs) → **what state the data is in now**. The last one decides whether re-driving it is safe."
+      }
+    },
+    {
+      "type": "table",
+      "title": "1 · The job's lineage — original attempt and its dead-letter copy",
+      "description": "Both rows of the job's life. pg-boss does not move a job into the dead-letter queue — it writes a NEW job there and leaves the original behind in `failed` state, so the DLQ row always reads retry_count 0. The retry history you want is on the original: it should show retry_count equal to the limit (5). The gap between the two created_on values is the backoff ladder playing out.",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 3 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${db}" },
+      "options": { "cellHeight": "sm", "footer": { "show": false } },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT name AS queue, id AS job_id, state, retry_count, created_on, substring(output->>'stack' from 'Error: [^\\n]*') AS error, data::text AS payload FROM pgboss.job WHERE data->'otel'->>'traceparent' LIKE '%$trace_id%' ORDER BY created_on",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "traces",
+      "title": "2 · The trace this job belonged to",
+      "description": "Recovered from the job's own payload — producers embed the trace context (data.otel.traceparent) so the trace survives the queue hop. The widest span is usually the reason the job failed.",
+      "gridPos": { "h": 14, "w": 24, "x": 0, "y": 11 },
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "targets": [{ "queryType": "traceql", "query": "$trace_id", "refId": "A" }]
+    },
+    {
+      "type": "logs",
+      "title": "3 · Every log line from that trace, all services",
+      "description": "Joined on trace_id, which the access-log middleware stamps on every line. Includes the job_failed lines written by the worker as it retried.",
+      "gridPos": { "h": 11, "w": 24, "x": 0, "y": 25 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "options": { "showTime": true, "wrapLogMessage": true, "enableLogDetails": true, "sortOrder": "Ascending" },
+      "targets": [{ "expr": "{namespace=\"blackbox\"} |= `$trace_id`", "refId": "A" }]
+    },
+    {
+      "type": "table",
+      "title": "4 · The order now",
+      "description": "Before re-driving: is the work actually outstanding? A dead letter whose order is already `paid` succeeded and was dead-lettered as collateral — re-driving it is a no-op, not a fix.",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 36 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "order-db" },
+      "options": { "cellHeight": "sm", "footer": { "show": false } },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT id, user_id, product_id, qty, amount_cents, status, created_at FROM orders WHERE id = NULLIF('$order_id','')::int",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "5 · The payments for that order",
+      "description": "`pending` with amount 0 means the money never moved. `succeeded` means it did, and this dead letter is noise.",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 36 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "payment-db" },
+      "options": { "cellHeight": "sm", "footer": { "show": false } },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT id, order_id, user_id, amount_cents, status, created_at FROM payments WHERE order_id = NULLIF('$order_id','')::int ORDER BY id",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "text",
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 43 },
+      "options": {
+        "mode": "markdown",
+        "content": "### Re-driving\n\nOnly after panels 4 and 5 show the work is genuinely outstanding. Moving a job back onto its work queue:\n\n```sql\nWITH moved AS (\n  DELETE FROM pgboss.job\n  WHERE name = 'order-mark-paid-dlq' AND id = '<job id>'\n  RETURNING data\n)\nINSERT INTO pgboss.job (name, data) SELECT 'order-mark-paid', data FROM moved;\n```\n\nSafe to repeat: the gateway dedupes on an order-scoped `Idempotency-Key` and order-service dedupes on `x-event-id`, so a replay cannot charge twice or emit a duplicate event."
+      }
+    }
+  ]
+}

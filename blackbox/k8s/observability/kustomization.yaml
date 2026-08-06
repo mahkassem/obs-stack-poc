@@ -41,3 +41,5 @@ configMapGenerator:
       - dashboards/outbox-health.json
       - dashboards/tracing.json
       - dashboards/order-traceability.json
+      - dashboards/dlq-all.json
+      - dashboards/dlq-one.json
