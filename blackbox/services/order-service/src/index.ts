@@ -79,6 +79,25 @@ app.get(
   })
 );
 
+// Service-to-service only: payment-service reads the order to learn what to
+// charge, *before* it calls the payment gateway. Separate from GET /orders
+// because that one is scoped to a user's own JWT; this is internal-token only.
+app.get(
+  "/orders/:id",
+  requireInternal,
+  wrap(async (req, res) => {
+    const userId = Number(req.query.userId);
+    if (!userId) return res.status(400).json({ error: "userId required" });
+    tagOrder(res, req.params.id as string);
+    const { rows } = await pool.query(
+      "SELECT * FROM orders WHERE id = $1 AND user_id = $2",
+      [req.params.id, userId]
+    );
+    if (!rows[0]) return res.status(404).json({ error: "order not found for user" });
+    return res.json(rows[0]);
+  })
+);
+
 // Service-to-service only: payment-service flips an order to paid.
 // Inbox: the x-event-id header (payment's job id, stable across retries)
 // dedupes redeliveries — a replay returns 200 without a second update/event.

@@ -54,6 +54,14 @@ export function tagOrder(res: { locals: Record<string, unknown> }, orderId: numb
   trace.getActiveSpan()?.setAttribute("order.id", id);
 }
 
+// Tag the active span with an arbitrary domain attribute. Use where there is no
+// res to hang things off — outbox workers, for instance, which have a span but
+// no request. Attribute names should read like `psp.charge.id`, so they group
+// sensibly in Tempo's attribute browser.
+export function tagSpan(key: string, value: string | number): void {
+  trace.getActiveSpan()?.setAttribute(key, value);
+}
+
 // Serialize the active trace context for embedding in an event payload, so
 // the redis pub/sub hop doesn't break the trace.
 export function eventContext(): Record<string, string> {

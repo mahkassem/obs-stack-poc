@@ -145,9 +145,20 @@ services:
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
       REDIS_URL: redis://redis:6379
       ORDER_URL: http://order-service:4003
+      PSP_URL: http://psp-mock:4006
     depends_on:
       payment-db: { condition: service_healthy }
       redis: { condition: service_healthy }
+
+  # Stand-in for a third-party payment gateway (Tap, Stripe, ...). Its latency is
+  # unpredictable by design and lands directly in order_settlement_ms.
+  psp-mock:
+    build: { context: ., dockerfile: services/psp-mock/Dockerfile }
+    restart: unless-stopped
+    environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: psp-mock
+      PORT: 4006
 
   realtime-service:
     build: { context: ., dockerfile: services/realtime-service/Dockerfile }
