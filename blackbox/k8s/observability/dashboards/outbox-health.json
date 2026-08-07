@@ -10,6 +10,70 @@
   "panels": [
     {
       "type": "row",
+      "title": "Early warning — before anything is given up on",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Jobs currently retrying",
+      "description": "A job retries five times over about a minute before it is dead-lettered. This rises first. If it is climbing while the dead-letter count is still zero, you have roughly a minute to act before work starts being abandoned.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 27 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "fillOpacity": 10 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum by (service_name, queue) (outbox_queue_depth{state=\"retry\", queue!~\".*-dlq\"})",
+          "legendFormat": "{{service_name}} / {{queue}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Oldest job still waiting",
+      "description": "How long the job at the front of the queue has been waiting. Queue depth tells you how MANY are waiting, not how long any of them has waited — depth can read 5 while the front job has been stuck for ten minutes.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 27 },
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "payment-db" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 30 },
+              { "color": "red", "value": 120 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(MAX(EXTRACT(EPOCH FROM (now() - created_on))), 0) AS \"oldest waiting\" FROM pgboss.job WHERE state IN ('created','retry') AND name NOT LIKE '%-dlq'",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "row",
       "title": "Settlement — did the purchase actually complete?",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
       "collapsed": false,

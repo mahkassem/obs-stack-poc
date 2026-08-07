@@ -9,6 +9,72 @@
   "editable": true,
   "panels": [
     {
+      "type": "row",
+      "title": "Payment gateway — the part you do not control",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 29 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Gateway response time",
+      "description": "Read p99, not p95. This dependency has a long tail by nature: a measured run showed p95 at 0.93s while p99 was 7.8s. p95 alone hides exactly the behaviour that hurts. Gateway time lands directly in how long a customer waits for their purchase to complete.",
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 30 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "fillOpacity": 5 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(traces_spanmetrics_latency_bucket{service=\"psp-mock\", span_kind=\"SPAN_KIND_SERVER\", span_name!~\".*healthz.*\"}[5m])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(traces_spanmetrics_latency_bucket{service=\"psp-mock\", span_kind=\"SPAN_KIND_SERVER\", span_name!~\".*healthz.*\"}[5m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(traces_spanmetrics_latency_bucket{service=\"psp-mock\", span_kind=\"SPAN_KIND_SERVER\", span_name!~\".*healthz.*\"}[5m])))",
+          "legendFormat": "p99",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Gateway calls and failures",
+      "description": "Failed charges retry and eventually give up, so a rising failure rate here turns into dead letters a minute later. If this climbs, check the gateway before blaming your own services.",
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 30 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum(rate(traces_spanmetrics_calls_total{service=\"psp-mock\", span_kind=\"SPAN_KIND_SERVER\", span_name!~\".*healthz.*\"}[5m]))",
+          "legendFormat": "calls/s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(traces_spanmetrics_calls_total{service=\"psp-mock\", span_kind=\"SPAN_KIND_SERVER\", span_name!~\".*healthz.*\", status_code=\"STATUS_CODE_ERROR\"}[5m])) or vector(0)",
+          "legendFormat": "failures/s",
+          "refId": "B"
+        }
+      ]
+    },
+    {
       "type": "nodeGraph",
       "title": "Service graph (Tempo metrics-generator)",
       "gridPos": { "h": 12, "w": 12, "x": 0, "y": 0 },
