@@ -12,6 +12,7 @@ Documentation:
 - [`docs/architecture.md`](docs/architecture.md) — services, data flow, events, observability wiring, deploy targets
 - [`docs/api.md`](docs/api.md) — endpoint reference + websocket protocol
 - [`docs/development.md`](docs/development.md) — dev loop, conventions, adding a service
+- [`docs/load-testing.md`](docs/load-testing.md) — how to load test, and a log of every run: what broke, why, and the fix
 - [`docs/running.md`](docs/running.md) — k8s/kind walkthrough, ArgoCD, HPA, using Grafana/Tempo/Loki/Prometheus, troubleshooting
 - [`INITIAL-PLAN.md`](INITIAL-PLAN.md) — the original design doc (historical)
 - [`docs/review/`](docs/review/README.md) — CTO-level architecture review: findings, HLD/LLD, roadmap, and the workload test suite in [`blackbox/load/`](blackbox/load/README.md)

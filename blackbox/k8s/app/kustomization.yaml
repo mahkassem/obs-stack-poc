@@ -44,11 +44,21 @@ configMapGenerator:
 patches:
   # All deployments: cpu request (required for the HPAs) and drop the fixed
   # replica count so the HPA owns scaling without ArgoCD selfHeal fighting it.
+  #
+  # Only for Deployments that HAVE an HPA. Stripping replicas from one that
+  # does not leaves it on the Kubernetes default of 1, silently — the manifest
+  # says 2, `kubectl get deploy` says 1, and nothing warns you. psp-mock hit
+  # exactly this: it ran single-replica through every load test and became the
+  # bottleneck the moment the database stopped being one.
   - target:
       kind: Deployment
+      name: auth-service|product-service|order-service|payment-service|realtime-service|api-gateway|frontend
     patch: |-
       - op: remove
         path: /spec/replicas
+  - target:
+      kind: Deployment
+    patch: |-
       - op: add
         path: /spec/template/spec/containers/0/resources
         value:
