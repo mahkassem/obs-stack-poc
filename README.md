@@ -14,6 +14,7 @@ Documentation:
 - [`docs/development.md`](docs/development.md) — dev loop, conventions, adding a service
 - [`docs/running.md`](docs/running.md) — k8s/kind walkthrough, ArgoCD, HPA, using Grafana/Tempo/Loki/Prometheus, troubleshooting
 - [`INITIAL-PLAN.md`](INITIAL-PLAN.md) — the original design doc (historical)
+- [`docs/review/`](docs/review/README.md) — CTO-level architecture review: findings, HLD/LLD, roadmap, and the workload test suite in [`blackbox/load/`](blackbox/load/README.md)
 
 Quick start:
 
