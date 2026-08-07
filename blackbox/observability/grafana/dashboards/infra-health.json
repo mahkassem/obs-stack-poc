@@ -9,6 +9,59 @@
   "editable": true,
   "panels": [
     {
+      "type": "row",
+      "title": "Limits — how close are we to running out?",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 37 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Database connections used (% of the limit)",
+      "description": "A raw connection count tells you nothing without the limit beside it. Each database allows 100. Postgres refuses new connections at 100%, and services fail in ways that look like application bugs.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 38 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "custom": { "fillOpacity": 8 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 70 },
+              { "color": "red", "value": 90 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "max by (db) (pg_stat_activity_count) / on(db) group_left max by (db) (pg_settings_max_connections) * 100",
+          "legendFormat": "{{db}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Table growth — rows",
+      "description": "processed_events is the one to watch: it gains a row per settled payment and nothing ever removes them. It sits on the write path of every settlement, so it gets slower as it grows.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 38 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 5 } }, "overrides": [] },
+      "targets": [
+        {
+          "expr": "sum by (relname) (pg_stat_user_tables_n_live_tup{relname=~\"orders|payments|users|products|processed_events\"})",
+          "legendFormat": "{{relname}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
       "type": "stat",
       "title": "Scrape targets down",
       "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
